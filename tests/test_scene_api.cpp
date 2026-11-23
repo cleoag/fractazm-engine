@@ -70,6 +70,20 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 3; ++i) shift += (right.eye[i] - left.eye[i]) * camera.right[i];
     CHECK(shift > 0 && std::memcmp(left.forward, right.forward, sizeof(left.forward)) == 0);
 
+    // At a 180-degree field of view a small drag still moves sideways by
+    // a finite local distance (Royal Hall used to exceed the scene boundary).
+    {
+        auto* wide = mb3d_scene_clone(scene);
+        MB3DCamera before{}, after{};
+        CHECK(wide && mb3d_scene_get_camera(wide, &before));
+        before.fov_y_degrees = 180;
+        CHECK(mb3d_scene_set_camera(wide, &before) && mb3d_scene_pan_camera(wide, 0.002, 0));
+        CHECK(mb3d_scene_get_camera(wide, &after));
+        const double shift = std::hypot(after.eye[0] - before.eye[0], after.eye[1] - before.eye[1], after.eye[2] - before.eye[2]);
+        CHECK(shift > 0 && shift < 2.1345 / before.zoom);
+        mb3d_scene_destroy(wide);
+    }
+
     // Navigation keeps the start plane out of the fractal. Dollying in shows
     // the surface ever closer without a cut; a camera put into the fractal
     // without the helpers shows one.
@@ -297,7 +311,7 @@ int main(int argc, char** argv) {
         }
         CHECK(picture == truth && pictureDepth == truthDepth);
 
-        // Requests: FINAL on Metal only, a valid lattice only.
+        // A valid lattice needs Metal for both draft and final frames.
         MB3DRenderRequest part{};
         part.width = 96; part.height = 72;
         part.quality = MB3D_QUALITY_FINAL;
@@ -306,15 +320,40 @@ int main(int argc, char** argv) {
         part.lattice_stride = 2;
         Frames refused;
         CHECK(mb3d_scene_render(scene, &part, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_UNSUPPORTED);
+        part.quality = MB3D_QUALITY_PREVIEW;
+        CHECK(mb3d_scene_render(scene, &part, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_UNSUPPORTED);
         part.lattice_x = 2;
         CHECK(mb3d_scene_render(scene, &part, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_FAILED);
         CHECK(refused.widths.empty());
         if (library) {
             part.backend = MB3D_BACKEND_METAL;
             part.metal_library = library;
-            part.quality = MB3D_QUALITY_PREVIEW;
             part.lattice_x = 0;
-            CHECK(mb3d_scene_render(scene, &part, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_UNSUPPORTED);
+            // DOF needs a dense final frame but is disabled in a draft. One
+            // off-centre part of an odd grid is one callback at target detail.
+            MB3DScene* dof = mb3d_scene_load((root + "/comparison/benchmark_scenes/effects-v1/integerpower8-dof.m3p").c_str(), error, sizeof(error));
+            CHECK(dof);
+            MB3DRenderRequest draft = part;
+            draft.width = 97; draft.height = 73; draft.preview_first_edge = 16;
+            draft.lattice_x = 1;
+            Frames samples;
+            CHECK(mb3d_renderer_render(renderer, dof, &draft, nullptr, collect, &samples, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
+            CHECK(samples.widths == std::vector<int>({48}) && samples.depth.size() == 48 * 37 && samples.visible > 0 &&
+                  samples.passCount == 1 && samples.backend == MB3D_BACKEND_METAL && !samples.fellBack);
+            MB3DRenderRequest denseDraft = draft;
+            denseDraft.lattice_stride = denseDraft.lattice_x = 0;
+            denseDraft.preview_first_edge = denseDraft.width;
+            Frames reference;
+            CHECK(mb3d_renderer_render(renderer, dof, &denseDraft, nullptr, collect, &reference, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
+            // This fixture has no random first step or inter-pixel draft effects.
+            for (int row = 0; row < 37; ++row) for (int column = 0; column < 48; ++column) {
+                const int sample = row * 48 + column, target = row * 2 * draft.width + column * 2 + draft.lattice_x;
+                CHECK(samples.depth[sample] == reference.depth[target] &&
+                      std::memcmp(&samples.last[4 * sample], &reference.last[4 * target], 4) == 0);
+            }
+            draft.quality = MB3D_QUALITY_FINAL;
+            CHECK(mb3d_renderer_render(renderer, dof, &draft, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_UNSUPPORTED && refused.widths.empty());
+            mb3d_scene_destroy(dof);
             part.quality = MB3D_QUALITY_FINAL;
             // The four parts of a frame against the frame rendered whole.
             MB3DRenderRequest whole = part;

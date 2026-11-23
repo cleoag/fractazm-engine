@@ -119,7 +119,9 @@ struct Pass { int width, height; };
 
 std::vector<Pass> passes(int width, int height, const MB3DRenderRequest& request) {
     std::vector<Pass> out;
-    if (request.quality == MB3D_QUALITY_PREVIEW) {
+    // A lattice addresses pixels of the requested camera grid. Its caller
+    // refines the picture by choosing the next offset, not by resizing it.
+    if (request.quality == MB3D_QUALITY_PREVIEW && request.lattice_stride <= 1) {
         const int longEdge = std::max(width, height);
         for (int edge = request.preview_first_edge > 0 ? request.preview_first_edge : 160;
              edge < longEdge; edge *= 2) {
@@ -425,8 +427,8 @@ bool keepPlaneClear(MB3DScene* scene, SurfaceProbe& probe) {
     double rejected = 0;
     while (!clear(near)) {
         rejected = near;
-        near *= 0.7;
-        if (near < smallest) return false;
+        if (near <= smallest) return false;
+        near = std::max(smallest, near * 0.7);
     }
     for (int i = 0; i < 4 && rejected > 0; ++i) {
         const double middle = std::sqrt(near * rejected);
@@ -436,11 +438,55 @@ bool keepPlaneClear(MB3DScene* scene, SurfaceProbe& probe) {
     return true;
 }
 
+bool withinNavigationBounds(const MB3DScene* scene, const Vec& from, const Vec& to, SurfaceProbe& probe) {
+    const Vec home{scene->nav_home[0], scene->nav_home[1], scene->nav_home[2]};
+    const auto distance = [&](const Vec& p) { return std::hypot(p[0] - home[0], p[1] - home[1], p[2] - home[2]); };
+    const double radius = distance(to);
+    if (radius > scene->nav_range && radius > distance(from)) return false;
+    return !scene->nav_open || probe.clearance(from) <= 0 || probe.clearance(to) > 0;
+}
+
+// Project a translation that ran out of clearance onto the local surface
+// tangent. Recheck the new observer and the near plane on the actual fractal.
+bool slideAlongSurface(MB3DScene* scene, const TMandHeader10& before, SurfaceProbe& probe) {
+    const Camera original(before);
+    const Vec from = viewpointOf(before);
+    const Vec displacement = mb3d::navigation::add(viewpointOf(scene->header), from, -1);
+    const double length = std::hypot(displacement[0], displacement[1], displacement[2]);
+    if (!(length > 0) || length > original.span) return false;
+    const Vec eye = original.eye();
+    const double h = std::max(original.span * 0.002, std::min(length, original.span * 0.05));
+    Vec gradient{};
+    for (int i = 0; i < 3; ++i) {
+        Vec a = eye, b = eye;
+        a[i] += h; b[i] -= h;
+        gradient[i] = probe.clearance(a) - probe.clearance(b);
+    }
+    const double magnitude = std::hypot(gradient[0], gradient[1], gradient[2]);
+    if (!(magnitude > 0)) return false;
+    for (double& component : gradient) component /= magnitude;
+    const double normal = displacement[0] * gradient[0] + displacement[1] * gradient[1] + displacement[2] * gradient[2];
+    if (normal >= 0) return false;
+    const Vec tangent = mb3d::navigation::add(displacement, gradient, -normal);
+    if (std::hypot(tangent[0], tangent[1], tangent[2]) < length * 0.05) return false;
+    for (double share : {1.0, 0.5, 0.25}) {
+        Camera moved = original;
+        moved.center = mb3d::navigation::add(original.center, tangent, share);
+        moved.changed = true;
+        scene->header = before;
+        moved.write(scene->header);
+        const Vec to = viewpointOf(scene->header);
+        if (!withinNavigationBounds(scene, from, to, probe)) continue;
+        if (keepPlaneClear(scene, probe)) return true;
+    }
+    return false;
+}
+
 // One gesture step: `change` moves the camera and may return where the start
 // plane goes (its distance from the viewpoint, 0: where it is); then the plane
 // is kept clear. A step that would put the camera into the fractal is taken back.
 template <class Change>
-int navigate(MB3DScene* scene, Change change) {
+int navigate(MB3DScene* scene, Change change, bool canSlide = false) {
     if (!scene || !Camera::supports(scene->header)) return 0;
     try {
         SurfaceProbe probe(scene->header, scene->addon, scene->resource_root);
@@ -454,17 +500,12 @@ int navigate(MB3DScene* scene, Change change) {
         if (near > 0) placePlane(scene->header, near);
         if (navigable(scene) && scene->nav_near > 0 && probe.valid() && wasFree) {
             const Vec from = viewpointOf(before), to = viewpointOf(scene->header);
-            const Vec home{scene->nav_home[0], scene->nav_home[1], scene->nav_home[2]};
-            const auto distance = [](const Vec& a, const Vec& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); };
-            // Not out of sight of the scene, and not through a wall with the viewpoint.
-            const bool leaves = distance(to, home) > scene->nav_range && distance(to, home) > distance(from, home);
-            const bool enters = scene->nav_open && probe.clearance(from) > 0 && !(probe.clearance(to) > 0);
-            if (leaves || enters) {
+            if (!withinNavigationBounds(scene, from, to, probe)) {
                 scene->header = before;
                 return 0;
             }
         }
-        if (!keepPlaneClear(scene, probe) && wasFree) {
+        if (!keepPlaneClear(scene, probe) && wasFree && !(canSlide && slideAlongSurface(scene, before, probe))) {
             scene->header = before;
             return 0;
         }
@@ -527,7 +568,7 @@ int mb3d_scene_set_camera(MB3DScene* scene, const MB3DCamera* in) {
 
 int mb3d_scene_rotate_camera(MB3DScene* scene, double yaw, double pitch, int fly) {
     if (!std::isfinite(yaw) || !std::isfinite(pitch)) return 0;
-    return navigate(scene, [&](Camera& camera, SurfaceProbe& probe) {
+    const int moved = navigate(scene, [&](Camera& camera, SurfaceProbe& probe) {
         // Close to a surface the camera turns about what it looks at: a turn
         // about a pivot far behind it would sweep the view away.
         if (!fly && camera.offset < 0 && navigable(scene) && probe.valid()) {
@@ -535,6 +576,16 @@ int mb3d_scene_rotate_camera(MB3DScene* scene, double yaw, double pitch, int fly
             if (ahead > 0 && 3 * ahead < -camera.offset) camera.repivot(3 * ahead);
         }
         camera.rotate(yaw, pitch, fly != 0);
+        return 0.0;
+    });
+    if (moved) return moved;
+    // A long orbit (or turning about the start plane) can carry the observer
+    // through a nearby wall. Keep the optical viewpoint fixed and turn there.
+    return navigate(scene, [&](Camera& camera, SurfaceProbe&) {
+        const auto plane = StartPlane::of(scene->header, camera.span, scene->nav_aspect);
+        const Vec observer = mb3d::navigation::add(camera.eye(), camera.forward, -plane.near);
+        camera.rotate(yaw, pitch, true);
+        camera.center = mb3d::navigation::add(observer, camera.forward, plane.near - camera.offset);
         return 0.0;
     });
 }
@@ -561,11 +612,19 @@ int mb3d_scene_pan_camera(MB3DScene* scene, double right, double up) {
             const double free = probe.clearance(camera.eye());
             double ahead = distanceAhead(camera, probe);
             ahead = ahead > 0 ? std::min(ahead, 4 * free) : free;
-            if (ahead > 0 && plane.near > 0) wider = (plane.near + ahead) / plane.near;
+            if (ahead > 0 && camera.span > 0) {
+                // The default optic distributes ray angles uniformly. Its central
+                // ray slope stays finite even at a vertical field of 180 degrees.
+                const double aspect = double(scene->header.Width) / std::max(1, scene->header.Height);
+                if (scene->header.bPlanarOptic == 0)
+                    wider += ahead * std::abs(scene->header.dFOVy) * (M_PI / 180) * aspect / camera.span;
+                else if (plane.near > 0)
+                    wider += ahead / plane.near;
+            }
         }
         camera.move(right * wider, up * wider, 0);
         return 0.0;
-    });
+    }, true);
 }
 
 int mb3d_scene_dolly_camera(MB3DScene* scene, double amount) {
@@ -605,7 +664,7 @@ int mb3d_scene_dolly_camera(MB3DScene* scene, double amount) {
             }
             camera.dolly(step);
             return near;
-        });
+        }, true);
         if (moved) return 1;
     }
     return 0;
@@ -987,8 +1046,8 @@ static MB3DRenderStatus renderScene(const MB3DScene* scene, const MB3DRenderRequ
             setError(error, error_size, "Invalid lattice: stride 2 to 4, x and y below it and inside the frame");
             return MB3D_RENDER_FAILED;
         }
-        if (cpu || preview) {
-            setError(error, error_size, "A lattice frame needs FINAL quality on the Metal backend");
+        if (cpu) {
+            setError(error, error_size, "A lattice frame needs the Metal backend");
             return MB3D_RENDER_UNSUPPORTED;
         }
     }

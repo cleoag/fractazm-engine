@@ -55,6 +55,7 @@ device-qualified. Output is always read back to CPU memory; frames up to
 | Gestures | `mb3d_scene_rotate_camera`, `_roll_camera`, `_pan_camera`, `_dolly_camera`, `_move_camera`, `_set_navigation_aspect`, `_get/_set_camera` |
 | Editor controls for colour and light | `mb3d_scene_get/_set_palette`, `_palette_positions`, `_palette_range`, `_fog`, `_light`, `_ambient`; detail is `_get/_set_iterations` |
 | Fast preview | `mb3d_scene_render` with `MB3D_QUALITY_PREVIEW`: passes doubling from `preview_first_edge` to the requested size, effects off |
+| Motion preview at target detail | PREVIEW with a Metal lattice: one subset of target pixels, effects off; the application picks the next offset or changes camera |
 | Maximum quality | `mb3d_scene_render` with `MB3D_QUALITY_FINAL`: one pass, all effects, Pascal-compatible precision on the CPU |
 | Many frames in a row | `mb3d_renderer_create`, `_render`, `_destroy`: a persistent renderer that keeps the Metal device, queue, shader library and passed setup checks between frames |
 | Adapting to frame time | `MB3DFrame.render_seconds`, `gpu_seconds`, `gpu_commands`, `pipelines_compiled`, `pipelines_loaded` |
@@ -119,6 +120,13 @@ so the picture stays while less of the near space is clipped.
   surface ahead when the pivot is further than that, and keeps it as the
   pivot. `mb3d_scene_pan_camera` moves in fractions of what the view shows at
   that surface.
+- A turn blocked by a nearby surface retries the rotation about the optical
+  viewpoint. When a pan or dolly runs out of room for the near plane, a local
+  slide along the estimated surface tangent can preserve the tangential
+  component of the request. Each candidate must pass the original range,
+  viewpoint and start-plane checks. A head-on request can still be refused.
+  At wide fields of view the angular optic uses its finite central ray slope
+  to convert a screen drag to scene units, including at 180 degrees.
 - Directions follow MB3D's camera matrix, whose second row is the direction of
   growing pixel rows: `up` points to the bottom edge of the picture. A positive
   `up` of `_pan_camera` or `_move_camera` therefore moves the picture up, a
@@ -148,7 +156,7 @@ neighbouring content. Shading does not change with the view and pixels land
 on whole positions, so it is a stand-in until the next rendered frame, not a
 replacement for it.
 
-A final frame can be rendered in parts so that an application shows it
+A draft or final frame can be rendered in parts so that an application shows it
 filling in (`lattice_stride` 2 to 4 in the request, Metal only). A part, a
 lattice frame, is every `stride`-th pixel of the frame along both axes from
 the offset (`lattice_x`, `lattice_y`), delivered as a small frame of its own:
@@ -161,6 +169,17 @@ part into a full-size picture and fills the pixels not rendered yet from
 those around them, so the picture is complete after every part. In Swift:
 `RenderSettings.lattice`, `Lattice.sequence(stride:)` and `LatticePicture`.
 
+For motion, request PREVIEW at the **target** width and height with stride 4
+and the first offset. One callback gives roughly 1/16 of the pixels, with
+the usual draft shading; `preview_first_edge` is ignored. Merge the part
+for display. If the camera stays put, request more offsets or go directly
+to a dense frame. Start a fresh picture when the camera, scene, size,
+stride or quality changes. FINAL parts must not be mixed with draft parts.
+Use elapsed time to choose between modes: one part can arrive much sooner
+than a dense draft, but a smaller dense draft can be faster still, and all
+parts can take longer than one dense frame
+([measured examples](../comparison/results/preview-lattice-20261119/REPORT.md)).
+
 - The parts together are close to the whole frame, not identical to it:
   ambient occlusion sees a coarser depth picture, and its dithering follows
   the part's rows. The whole frame stays the reference; an application
@@ -171,14 +190,15 @@ those around them, so the picture is complete after every part. In Swift:
   parts of stride 2 took 1.06 to 1.20 times; one scene with a volume stage,
   which every part repeats, took 3.26 and 1.51 times
   ([record](../comparison/results/lattice-frames-20261111/REPORT.md)).
-- Refused: the CPU backend, previews, depth of field, normals from the depth
-  buffer, tiled renders. A part always renders in the general Metal engine,
+- Refused: the CPU backend, normals from the depth buffer, tiled renders and
+  FINAL parts with depth of field (PREVIEW turns it off). A part always renders in the general Metal engine,
   also for scenes whose whole frame the first engine takes.
 - A part needs the buffers of a frame of its own size, so a picture too large
   for a device's memory as a whole frame can still be rendered in parts.
 
-`mb3d_scene_admits` answers before a render whether the device takes a frame:
-it runs the Metal engines, in the order a render tries them, up to the first
+`mb3d_scene_admits` checks FINAL quality, even when given a PREVIEW request;
+for example, its refusal of a final part with depth of field need not apply to a draft part.
+It runs the Metal engines, in the order a final render tries them, up to the first
 GPU command (capabilities, options, the buffers of the frame against the
 limits the device reports, `recommendedMaxWorkingSetSize` and
 `maxBufferLength`) and returns there. It

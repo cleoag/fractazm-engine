@@ -223,6 +223,11 @@ the rest keeps the CPU's logical task order.
 
 ### Navigation preview sessions
 
+The public scene API also supports PREVIEW with a lattice in the production
+general Metal engine: one offset, draft shading, rays at the target size,
+and no CPU fallback. This reuses the FINAL lattice kernels; it does not
+use the viewer's approximate formula profile. See [LIBRARY.md](LIBRARY.md).
+
 For the optional viewer (`apps/macos_viewer/`); neither session extends
 full-scene or formula acceptance. `NavigationPreviewSession`
 (`navigation_preview.*`, own metallib) serves closed fresh-state capabilities

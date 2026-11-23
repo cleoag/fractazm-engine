@@ -365,8 +365,8 @@ public struct RenderSettings: Sendable {
     /// main thread. With it, a frame of 640 px or more is preceded by a quarter-size
     /// frame in full quality.
     public var onProgress: (@Sendable (Double) -> Void)?
-    /// Renders this part of the frame instead of the whole (final quality on Metal
-    /// only): the frame delivered has the lattice's pixels. Nil: the whole frame.
+    /// On Metal, returns this part of the target grid in one pass, in preview
+    /// or final quality. `previewFirstEdge` is ignored. Nil: a dense render.
     public var lattice: Lattice?
     /// Told the stage each pass begins (`pass` of `passCount`, 0-based); called on
     /// the rendering thread. With `onProgress` the quarter-size pass goes through
@@ -404,8 +404,8 @@ public enum Renderer {
         return status == MB3D_RENDER_SUCCESS ? nil : String(cString: message)
     }
 
-    /// Renders `scene` off the caller's thread. A preview yields growing passes; the
-    /// last frame is the result. Ending the iteration early cancels the render.
+    /// Renders `scene` off the caller's thread. A dense preview yields growing passes;
+    /// a lattice yields one part. Ending the iteration early cancels the render.
     public static func frames(of scene: Scene, settings: RenderSettings) -> AsyncThrowingStream<Frame, Error> {
         stream(scene: scene, settings: settings, session: nil)
     }

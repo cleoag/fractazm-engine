@@ -133,8 +133,9 @@ int mb3d_scene_set_camera(MB3DScene* scene, const MB3DCamera* camera);
  * When there is room again the plane goes back, up to the size the gestures
  * started from (the loaded scene or the last mb3d_scene_set_camera).
  *
- * A step that would leave no free start plane (the viewpoint would enter the
- * fractal) is not made: the call returns 0 and the camera stays. Unchecked,
+ * A blocked turn can pivot at the viewpoint. A blocked pan or dolly can slide
+ * along the surface if that direction passes the same clearance checks.
+ * A step that still leaves no free start plane is not made: the call returns 0 and the camera stays. Unchecked,
  * as before, are scenes whose own start plane cuts the fractal, panoramas, and
  * scenes with a formula that reads a map.
  */
@@ -313,7 +314,8 @@ int mb3d_scene_set_ambient(MB3DScene* scene, double amount);
 typedef enum { MB3D_BACKEND_AUTO = 0, MB3D_BACKEND_CPU = 1, MB3D_BACKEND_METAL = 2 } MB3DBackend;
 
 typedef enum {
-    /* Coarse-to-fine draft passes without AO, shadows, reflections and DOF. */
+    /* Draft without AO, hard shadows, reflections and DOF. Coarse-to-fine
+     * when dense; a Metal lattice request returns just the chosen part. */
     MB3D_QUALITY_PREVIEW = 0,
     /* One pass at the requested size with every authored effect. */
     MB3D_QUALITY_FINAL = 1
@@ -368,7 +370,7 @@ typedef struct {
      * (pass 0 of 2); that pass also calibrates the reported fraction. */
     MB3DProgressCallback progress;
     void* progress_user;
-    /* FINAL on Metal only; 0: the whole frame. A lattice frame: every
+    /* Metal only; 0: the whole frame. A lattice frame: every
      * lattice_stride-th pixel (2 to 4) of the width x height frame, starting at
      * pixel (lattice_x, lattice_y), both below the stride. See "Lattice frames". */
     int lattice_stride, lattice_x, lattice_y;
@@ -407,14 +409,15 @@ typedef struct {
 
 /* ---- Lattice frames ------------------------------------------------------
  *
- * A FINAL frame can be rendered in parts that each cover the whole picture: a
+ * A PREVIEW or FINAL frame can be rendered in parts that each cover the whole picture: a
  * request with `lattice_stride` s renders pixels (x + i*s, y + j*s) of the
  * frame and delivers them as one frame of ceil((width - x) / s) by
- * ceil((height - y) / s) pixels, in one pass and without the quarter-size pass.
+ * ceil((height - y) / s) pixels, in one pass. There are no intermediate
+ * sizes (preview_first_edge is ignored) and no quarter-size calibration.
  * The s*s requests with every (x, y) below s render every pixel of the frame
- * once, each in about 1/(s*s) of the frame's time and memory, so the picture
- * can be shown while it fills and a frame too large for the device's buffers
- * can still be rendered.
+ * once. A part has about 1/(s*s) of the pixels; preparation, resources and
+ * some stages have a fixed cost per part. The picture can be shown while it
+ * fills, and smaller pixel buffers may allow a larger target on the device.
  *
  * Each pixel is computed as in the whole frame (same ray, thresholds and step
  * sizes), with two differences that make the assembled picture close to the
@@ -424,8 +427,8 @@ typedef struct {
  * random first step) carry it along the lattice. A frame for export is
  * rendered whole.
  *
- * Refused (MB3D_RENDER_UNSUPPORTED): the CPU backend, PREVIEW, scenes with
- * depth of field or Z-buffer normals (both read neighbours of the full frame),
+ * Refused (MB3D_RENDER_UNSUPPORTED): the CPU backend, scenes using
+ * Z-buffer normals, or FINAL with depth of field (these need full-frame neighbours),
  * and scenes the Metal renderer does not take.
  */
 
@@ -461,8 +464,8 @@ int mb3d_lattice_merge(unsigned char* rgba, unsigned short* depth, unsigned char
 typedef void (*MB3DFrameCallback)(const MB3DFrame* frame, void* user);
 
 /**
- * Render the scene. PREVIEW delivers several frames of growing resolution,
- * FINAL delivers one. `cancel` may be NULL. Returns MB3D_RENDER_SUCCESS,
+ * Render the scene. Dense PREVIEW delivers frames of growing resolution;
+ * a lattice request delivers one part. `cancel` may be NULL. Returns MB3D_RENDER_SUCCESS,
  * MB3D_RENDER_CANCELLED, MB3D_RENDER_UNSUPPORTED or MB3D_RENDER_FAILED.
  */
 MB3DRenderStatus mb3d_scene_render(const MB3DScene* scene, const MB3DRenderRequest* request,

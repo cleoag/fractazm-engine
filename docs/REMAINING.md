@@ -32,7 +32,12 @@ of value for the planned macOS, iOS and visionOS applications:
 5. Navigation (`mb3d_scene_dolly_camera`, `_pan_camera`, the plane kept
    clear by every gesture helper): checked by the release test on one scene on
    the CPU and by contact sheets of four gallery scenes on Metal on an M4 Pro
-   (fly in, turn, pan, back out). Open: the cost of the CPU distance estimate
+   (fly in, turn, pan, back out). Blocked turns can pivot at the observer and
+   blocked translations can slide along a clear tangent. The 180-degree angular
+   camera has a bounded drag rate. On the M4 Pro, the app accepted all 8,340
+   gestures in its 139-scene gallery flight and rendered every reported frame
+   on Metal ([measurement](../comparison/results/flight-navigation-20261121/README.md)).
+   Open: the cost of the CPU distance estimate
    on iPhone and iPad; a start plane tested at more than its centre; raising
    iterations with the zoom; scenes with map formulas and scenes authored with
    a cut, which the helpers leave unchecked; the depth fog, which is tied to
@@ -70,6 +75,13 @@ of value for the planned macOS, iOS and visionOS applications:
      MH, Dainbramage - Hydra). Tripling gains 1.5 times, and
      QuatP4hybridJulia leaves Metal as well.
    - `mb3d_scene_reproject_frame` has run on macOS only, and on three scenes.
+   - Metal PREVIEW can render one lattice of the target grid. The first part
+     was useful for motion on the Mac, but fixed volume work (KochSurf) and
+     ordered surface tracing (Housing) still limit latency. Next: measure
+     reusing unchanged volume work between parts of the same snapshot and
+     compare sparse previews with a reprojected last frame during gestures
+     on the target device. Do not infer mobile command safety from the Mac
+     [measurements](../comparison/results/preview-lattice-20261119/REPORT.md).
    - iPad Pro M1, the application (2026-11-11): PREVIEW frames can end with
      Metal's `Impacting Interactivity`
      (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`): the system
