@@ -902,6 +902,27 @@ def generate(output, report_path, compiler):
                 lowered = lower_typed_seed_reads(lowered,entry)
                 lowered = lower_group02_integer_semantics(lowered, entry, row["traits"])
                 lowered = lower_riemann_native(lowered,entry)
+                if entry.id == 3601:  # MagVsXYZabs
+                    lowered = replace_tokens(lowered, "pow(", "mb3d_fp32::magnitude_power(")
+                    for angle,axis in zip(("theta","phi","tango"),"xyz"):
+                        lowered = replace_tokens(lowered,f"atan2(r,b*fabs({axis}))",
+                            f"mb3d_fp32::scaled_angle_cosine(r,b*fabs({axis}),Axiom_1,CxM)")
+                        lowered = replace_tokens(lowered,f"cos(Axiom_1*{angle}+CxM)",angle)
+                    if lowered.count("scaled_angle_cosine")!=3 or "cos" in lowered or "atan2" in lowered:
+                        raise ValueError("MagVsXYZabs angle contract changed")
+                    row["arithmetic_contract"] = "magvsxyzabs_reduced_phase_fp32"
+                if entry.id == 10050:  # ABoxPlatinumB
+                    lowered = replace_tokens(lowered,"abs(v+fold)-(abs(v-fold)+v)","platinum_fold(v,fold)")
+                    if lowered.count("platinum_fold")!=1:
+                        raise ValueError("ABoxPlatinumB fold contract changed")
+                    row["arithmetic_contract"] = "platinum_piecewise_fold_fp32"
+                if entry.id == 10049:  # Mandalex
+                    start="using E = numeric::Extended80;"
+                    lowered=replace_tokens(lowered,start,
+                        "if(params.resources->orbit_error)return unrotated_mandalex(p,params,de,*params.resources->orbit_error);"+start)
+                    if lowered.count("unrotated_mandalex")!=1:
+                        raise ValueError("Mandalex body contract changed")
+                    row["arithmetic_contract"] = "mandalex_compensated_identity_fp32"
                 lowered = lower_aboxmod1_inner_scale(lowered,entry)
                 lowered = lower_lambdas(lower_map_bindings(lowered,bool(row["traits"]&(1<<14))))
                 lowered = lower_group03_original_semantics(lowered, entry, row["traits"])
@@ -914,6 +935,36 @@ def generate(output, report_path, compiler):
                     row["caller_state_contract"] = "saved_rout"
                 if entry.id == 10269:
                     row["arithmetic_contract"] = "source_ordered_fp32"
+                if entry.id in (3601, 3676):
+                    start, helper = (("const float Power=params[0];", "mag_point")
+                                     if entry.id == 3601 else ("using namespace numeric;", "rec_point"))
+                    lowered = replace_tokens(lowered, start,
+                        "if(params.resources->orbit_error && mag_residual_domain(p,*params.resources->orbit_error))"
+                        f"return {helper}(p,params,*params.resources->orbit_error);" + start)
+                    if lowered.count(helper) != 1:
+                        raise ValueError("MagVsXYZabs / _recFold entry contract changed")
+                    row["arithmetic_contract"] = "mag_fold_orbit_residual_fp32"
+                if entry.id in (7065, 7076):
+                    lowered = replace_tokens(lowered, "atan2(", "mb3d_fp32::polar(")
+                    lowered = replace_tokens(lowered, "float c=cos(rot); float s=sin(rot);",
+                        "float2 cs=mb3d_fp32::circular(rot); float c=cs.y,s=cs.x;")
+                    if lowered.count("polar") != 1 or lowered.count("circular") != 1:
+                        raise ValueError("Polygon sector contract changed")
+                    row["arithmetic_contract"] = "reduced_sector_fp32"
+                if entry.id == 7010:
+                    lowered = replace_tokens(lowered, "sin((coord-Offset1)*Scale1)",
+                                             "mb3d_fp32::circular((coord-Offset1)*Scale1).x")
+                    if lowered.count("circular") != 1:
+                        raise ValueError("_SinY coordinate contract changed")
+                    row["arithmetic_contract"] = "reduced_sine_fp32"
+                if entry.id == 7043:
+                    lowered = replace_tokens(lowered,
+                        "float new_x=abs(R-p.x)*abs(cos(p.y)); float new_y=new_x*tan(p.y);",
+                        "float2 cs=mb3d_fp32::circular(p.y); float new_x=abs(R-p.x)*abs(cs.y);"
+                        "float new_y=new_x*(abs(p.y)<=8192.f?cs.x/cs.y:tan(p.y));")
+                    if lowered.count("circular") != 1:
+                        raise ValueError("_invtorical angle contract changed")
+                    row["arithmetic_contract"] = "reduced_tangent_fp32"
                 row["reasons"] = blocked_constructs(lowered)
                 row["selected_arm_sha256"] = digest(selected)
                 row["numeric_helpers"] = sorted(set(re.findall(r'\bnumeric\s*::\s*(\w+)', " ".join(lowered))))
@@ -928,6 +979,8 @@ def generate(output, report_path, compiler):
                 name = f"formula_{entry.id}.metal.h"
                 destination = output / name
                 prefix = f"// Generated from {entry.source}; ARM branch, Native FP32.\n// Qualification: NOT RUN. Do not count source emission as GPU support.\n"
+                if entry.id == 3601:
+                    prefix += '#include "../stable_math.metal.h"\n'
                 write_if_changed(destination,prefix + "#pragma once\nnamespace mb3d_native { namespace formula_" + str(entry.id) + " {\n" +
                     "template<uint ID> FormulaVec3 execute_formula(FormulaVec3, FormulaParams, thread float&);\n" +
                     "template<uint ID> FormulaVec3 execute_formula_with_direct_map(FormulaVec3, FormulaParams, thread float&, bool);\n" +
@@ -943,7 +996,7 @@ def generate(output, report_path, compiler):
             except (OSError, ValueError) as error:
                 # A changed audited contract must stop generation, not drop
                 # its body while retaining an old generated result contract.
-                if (entry.id in (8065, 1509) or entry.id in DIRECT_COORDINATE_RESULTS or
+                if (entry.id in (8065, 1509, 3601, 3676, 7010, 7043, 7065, 7076) or entry.id in DIRECT_COORDINATE_RESULTS or
                         entry.id in RECIPROCAL_SQUARE_FIRST or
                         entry.id in GROUP02_INTEGER_SEMANTICS or
                         entry.id in GROUP03_ORIGINAL_SEMANTICS or

@@ -63,6 +63,10 @@ if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
     string(REPLACE "xros" "xrsimulator" MB3D_METAL_SDK_DEFAULT "${MB3D_METAL_SDK_DEFAULT}")
 endif()
 set(MB3D_METAL_SDK "${MB3D_METAL_SDK_DEFAULT}" CACHE STRING "xcrun SDK used to compile Metal shaders")
+option(MB3D_METAL_SLICED_PRIMARY "Experimental bounded independent primary ray commands" OFF)
+if(MB3D_METAL_SLICED_PRIMARY)
+    set(MB3D_PRIMARY_SHADER_FLAG -DMB3D_METAL_SLICED_PRIMARY=1)
+endif()
 # Minimum-OS flag for the application shader library, e.g. -mios-version-min=17.0.
 # Empty keeps the SDK default, so ordinary builds are unchanged.
 set(MB3D_METAL_MIN_OS_FLAG "" CACHE STRING "Minimum OS flag passed to the Metal compiler for metal_native_scene.metallib")
@@ -418,7 +422,7 @@ if(MB3D_BUILD_METAL_EXACT_SCENE OR MB3D_ENABLE_METAL_RENDERER)
             -MD -MF "${CMAKE_CURRENT_BINARY_DIR}/metal_native_scene.d"
             -o "${CMAKE_CURRENT_BINARY_DIR}/metal_native_scene.air"
         COMMAND "${MB3D_XCRUN}" -sdk ${MB3D_METAL_SDK} metal -std=metal3.1 ${MB3D_METAL_MIN_OS_FLAG} -fno-fast-math -ffp-contract=fast
-            -I "${CMAKE_SOURCE_DIR}" -I "${MB3D_EXACT_DIR}" -c "${MB3D_NATIVE_FORMULA_DIR}/general_kernels.metal"
+            -I "${CMAKE_SOURCE_DIR}" -I "${MB3D_EXACT_DIR}" ${MB3D_PRIMARY_SHADER_FLAG} -c "${MB3D_NATIVE_FORMULA_DIR}/general_kernels.metal"
             -MD -MF "${CMAKE_CURRENT_BINARY_DIR}/metal_native_general.d"
             -o "${CMAKE_CURRENT_BINARY_DIR}/metal_native_general.air"
         # Ordered DOF accumulation retains explicit FP32 store/grouping order.
@@ -642,6 +646,10 @@ if(MB3D_ENABLE_METAL_RENDERER)
         comparison/metal_exact/scene_host.cpp comparison/metal_exact/shadow_host.cpp
         comparison/metal_exact/ao_host.cpp comparison/metal_exact/color_host.cpp
         comparison/metal_exact/native_reflection_host.cpp)
+    if(MB3D_METAL_SLICED_PRIMARY)
+        target_compile_definitions(mb3d_native_formula_host PUBLIC MB3D_METAL_SLICED_PRIMARY=1)
+        target_compile_definitions(mb3d_tests_scene_api PRIVATE MB3D_METAL_SLICED_PRIMARY=1)
+    endif()
     target_include_directories(mb3d_native_formula_host PRIVATE "${CMAKE_SOURCE_DIR}")
     target_link_libraries(mb3d_native_formula_host PUBLIC mb3d_io)
     # Preparation inventory only: no Metal framework/device or shader dependency.

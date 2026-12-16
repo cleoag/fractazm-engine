@@ -71,7 +71,9 @@ void marker(Dispatch& d) {
 }
 
 NativeAOResult RunNativeScreenAO(Metal&m,const NativeAOPreparation& preparation,id<MTLBuffer> input,
-    std::uint64_t budget,const native_metal::ScreenAOExecutionPolicy& execution,const std::function<void()>& poll) {
+    std::uint64_t budget,const native_metal::ScreenAOExecutionPolicy& execution,const std::function<void()>& poll,
+    std::uint32_t maxSeedChunks) {
+    require_ao(maxSeedChunks>=1 && maxSeedChunks<=8,"AO command chunk limit");
     using namespace mb3d_native_ao;const auto&p=preparation.params;
     require_ao(valid(p)&&p.algorithm<=9,"AO screen preparation");
     execution.validate(preparation);
@@ -179,8 +181,11 @@ NativeAOResult RunNativeScreenAO(Metal&m,const NativeAOPreparation& preparation,
                     const U32 quota=execution.rng().continuation;
                     const U32 batches=(maximum_pixels+quota-1)/quota;
                     const U32 chunks=execution.seed_continuation_chunks();
-                    for(U32 batch=0;batch<batches;batch+=chunks){const U32 reset=batch==0;
-                        const U32 count=std::min(chunks,batches-batch);
+                    // Preserve the certified collective and its lane state even
+                    // for a single continuation. Only move the command fence.
+                    const U32 perCommand=std::min(chunks,maxSeedChunks);
+                    for(U32 batch=0;batch<batches;batch+=perCommand){const U32 reset=batch==0;
+                        const U32 count=std::min(perCommand,batches-batch);
                         const chunk::Run chunkRun{chunkOwners,chunkTotal,batch,count};
                         d.run(chunkPrefix?"native_ao_chunk_lanes":chunks>1?"native_ao_seed_lanes_collective":certified?"native_ao_seed_lanes_certified":"native_ao_seed_lanes",p.logical_lanes,[&](id<MTLComputeCommandEncoder> e){
                             [e setBuffer:records offset:0 atIndex:0];
@@ -287,7 +292,7 @@ NativeAOResult RunNativeScreenAO(Metal&m,const NativeAOPreparation& preparation,
 NativeAOResult RunNativeDistanceAO(Metal&m,const mb3d_native_ao::DEParams&p,const ExactScene&scene,
     const mb3d_native::NativeFormulaProgram&program,const mb3d_native::NativeFormulaProgram*second,id<MTLBuffer>camera,id<MTLBuffer>input,
     id<MTLBuffer>maps,id<MTLBuffer>map_pixels,U32 map_count,U32 map_elements,
-    std::uint64_t budget,const native_metal::DistanceAOExecutionPolicy& execution,const std::function<void()>&poll) {
+    std::uint64_t budget,const native_metal::DistanceAOExecutionPolicy& execution,const std::function<void()>&poll,U32 maxPixelBatch) {
     using namespace mb3d_native_ao;using namespace mb3d_native;
     require_ao(valid_de(p)&&scene.width==p.width&&scene.height==p.height,"DE AO dimensions");
     execution.validate(program,p,second);
@@ -334,7 +339,8 @@ NativeAOResult RunNativeDistanceAO(Metal&m,const mb3d_native_ao::DEParams&p,cons
             result.dispatches+=scanned.commands;result.commands+=scanned.commands;
             result.seed_generation_commands+=result.commands-before;
         }
-        const U32 batch=execution.entry().dispatch_batch;
+        require_ao(maxPixelBatch>0,"DE AO pixel batch");
+        const U32 batch=std::min(execution.entry().dispatch_batch,maxPixelBatch);
         for(U32 first=0;first<n;first+=batch) {
             const Launch launch{first,std::min(batch,n-first),n,0};
             d.run("native_ao_de_pixels",launch.count,[&](id<MTLComputeCommandEncoder>e){

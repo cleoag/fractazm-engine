@@ -130,8 +130,8 @@ Install, then reopen PowerShell (no Developer Command Prompt needed):
   `PATH`. The release scope uses only the Python standard library.
 
 ```powershell
-git clone --config core.autocrlf=false https://github.com/cleoag/mb3d_cpp_port.git
-cd mb3d_cpp_port
+git clone --config core.autocrlf=false https://github.com/cleoag/fractazm-engine-dev.git fractazm-engine
+cd fractazm-engine
 python scripts/bootstrap_windows.py --jobs 4
 ```
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Working rules for `mb3d_cpp_port`. Start at [README.md](README.md) for the
+Working rules for `fractazm-engine-dev`. Start at [README.md](README.md) for the
 status table and document index.
 
 ## Release workflow

@@ -21,6 +21,7 @@ constant constexpr unsigned int FORMULA_MANDALEX = 10049;
 
 }
  template < > FormulaVec3 execute_formula < FORMULA_MANDALEX > ( FormulaVec3 p , FormulaParams params , thread float & de ) {
+ if ( params . resources -> orbit_error ) return unrotated_mandalex ( p , params , de , * params . resources -> orbit_error );
  using E = numeric :: Extended80;
  numeric :: ExtendedScope scope;
  struct NativeClosure0 {

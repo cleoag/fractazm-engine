@@ -156,6 +156,41 @@ neighbouring content. Shading does not change with the view and pixels land
 on whole positions, so it is a stand-in until the next rendered frame, not a
 replacement for it.
 
+The development Swift package also includes the optional
+`MB3DRenderCache` module. Its `MotionCache` stores original preview
+frames and individual stride-four samples. Insert a frame with its fitted
+scene, full grid dimensions and camera revision. Call `move()` when
+the camera changes, then project a snapshot on a background task.
+Create a new cache on scene, content or aspect changes. Never insert an
+interpolated lattice picture or mix final lighting with preview samples.
+The display pass reports the direct coverage of each lattice offset and
+the number of projected pixels reused before filling. The overload
+`project(to:width:height:revision:samplingWidth:samplingHeight:)` takes
+the output dimensions first (each 1...256), then the current ray grid
+(each positive and no larger than the corresponding output dimension).
+Fit both grids to the same view. Use the sampling dimensions when
+computing the fraction covered per offset and the output dimensions
+for the returned image. Omitting the sampling dimensions uses one grid.
+A nil result leaves the application's ordinary preview path available. The C query
+`mb3d_scene_frame_projection` supplies the exact packed-depth coefficients
+of a full grid including the clip volume. Neither the query nor the Swift
+module is required by the pinned 1.0 SDK.
+See [display constraints](GPU.md#render-cache-for-motion).
+
+For [adaptive sampling](GPU.md#adaptive-ray-selection-for-previews),
+use the matching sliced SDK and metallib. Set `selectCells: true` on
+the projection with explicit sampling dimensions (2...192 per axis).
+Use `Preview.cells` as `RenderSettings.previewCells` on a Metal
+`RenderSession` preview with those sampling dimensions and the
+stride-four lattice at (0,0). The C entry point is
+`mb3d_renderer_render_cells`. Each byte selects dx + 4 × dy within a
+cell, in row order. Partial edge cells must select a valid site too.
+Keep that array with the resulting packed frame and supply both to
+`MotionCache.insert` with the same lattice. Never merge these samples
+as a regular lattice or reproject the packed frame as a dense image.
+Discard plans on size or content changes. A regular lattice can start
+the next projection. Existing lattice and final requests are unchanged.
+
 A draft or final frame can be rendered in parts so that an application shows it
 filling in (`lattice_stride` 2 to 4 in the request, Metal only). A part, a
 lattice frame, is every `stride`-th pixel of the frame along both axes from
@@ -169,6 +204,13 @@ part into a full-size picture and fills the pixels not rendered yet from
 those around them, so the picture is complete after every part. In Swift:
 `RenderSettings.lattice`, `Lattice.sequence(stride:)` and `LatticePicture`.
 
+When a scene enables a random first step, the scene API seeds the step
+length by the full target pixel address on CPU and Metal. A lattice or
+adaptive cell samples the same distance stream as that site in a whole
+frame. Discard old cached frames when changing engine versions. The CLI
+matches this stream with `--pixel-jitter`. Other task-dependent effects
+still require equal worker counts for comparisons.
+
 For motion, request PREVIEW at the **target** width and height with stride 4
 and the first offset. One callback gives roughly 1/16 of the pixels, with
 the usual draft shading; `preview_first_edge` is ignored. Merge the part
@@ -178,7 +220,14 @@ stride or quality changes. FINAL parts must not be mixed with draft parts.
 Use elapsed time to choose between modes: one part can arrive much sooner
 than a dense draft, but a smaller dense draft can be faster still, and all
 parts can take longer than one dense frame
-([measured examples](../comparison/results/preview-lattice-20261119/REPORT.md)).
+([measured examples](../comparison/results/preview-lattice-20261119/REPORT.md),
+[phone and tablet comparisons](../comparison/results/progressive-motion-20261215/REPORT.md)).
+
+Use `stage` for preview as well as final passes. A zero or absent
+`progress` fraction can accompany work in progress. Track the current
+request separately, invalidate callbacks on cancellation or replacement,
+and show a retry wait explicitly. For multipart rendering, count finished
+offsets and estimate remaining time from parts without pipeline setup.
 
 - The parts together are close to the whole frame, not identical to it:
   ambient occlusion sees a coarser depth picture, and its dithering follows
@@ -224,6 +273,17 @@ header gives the range and the step of each. A setter given what its getter
 returned leaves the scene bytes unchanged, so opening an editor does not
 alter the picture. The light pad is in view axes also for a light fixed to
 the object.
+
+### Metal diagnostics
+
+Set `MB3D_METAL_DIAGNOSTICS=1` before launch to print a line on stderr for
+each Metal API render pass returning from the backend. It includes the pass,
+size, lattice, backend success flag, session wait, pipeline preparation,
+command count, peak GPU time and kernel, maximum CPU command wait and elapsed
+time from cancellation to backend return (milliseconds, -1 if absent).
+Compilation and queue contention can dominate a short GPU run. A command
+waiting at least 100 ms or failing also prints an individual line. These
+diagnostics do not change the public ABI or request cancellation.
 
 ### Quick pipelines
 
@@ -342,14 +402,51 @@ job handles.
 
 ## Building
 
-`docs/BUILD.md` owns the CMake commands. For applications:
+`docs/BUILD.md` owns the CMake commands. For application development, use a
+[versioned SDK](https://github.com/cleoag/fractazm-sdk/releases) containing
+`swift/` and `xcframework/`. The 1.0 and 1.1 packages cover arm64 macOS, iOS and iOS
+simulator. Engine source releases are tracked independently in
+[fractazm-engine](https://github.com/cleoag/fractazm-engine).
+
+For local development with [Fractazm](https://github.com/cleoag/fractazm-app),
+keep the engine checkout in `../fractazm-engine` relative to the app or supply
+its absolute path. Build the needed slices here, then run
+`FRACTAZM_ENGINE=../fractazm-engine scripts/build.sh mac` in the app.
+Run `scripts/build.sh mac` without the override to restore its pinned SDK.
+The app archive script only accepts the pinned SDK.
+
+For 1.1 the default iOS library [limits independent work](GPU.md#independent-rays-on-ios)
+and shortens commands on the same session following an OS interruption.
+The client still receives an error for the interrupted request and owns retries.
+
+The 1.1 release candidate selects sliced independent primary rays on
+the iOS device and simulator. Use a clean checkout for each package.
+The [iPad comparison](../comparison/results/engine11-rc-20261216/REPORT.md)
+records the reason for selecting it. The Mac slice stays dense.
+
+Available framework builds:
 
 ```sh
 scripts/build_xcframework.sh            # macOS, iOS, visionOS and simulators
 scripts/build_xcframework.sh macos ios  # a subset
+scripts/build_xcframework.sh --sliced-ios macos ios ios-simulator  # 1.1 candidate
 ```
 
-The result is `xcframework/MB3D.xcframework` (one merged static library
+For the [experimental primary schedule](GPU.md#experimental-sliced-primary-rays)
+use a separate local SDK. These commands leave the pinned SDK and the
+normal `xcframework/` untouched.
+
+```sh
+scripts/build_xcframework.sh --sliced-primary ios ios-simulator macos
+cd ../fractazm-app
+FRACTAZM_ENGINE=../fractazm-engine/comparison/runs/sliced-primary-sdk scripts/build.sh mac
+```
+
+For a device, use the same override and `scripts/build.sh ios TEAM_ID`.
+Keep the engine checkout available while developing against its Swift sources.
+Run the app build without the override to return to the pin.
+
+The normal result is `xcframework/MB3D.xcframework` (one merged static library
 and the C headers per platform) and `xcframework/metallib/<platform>/
 metal_native_scene.metallib`, which the application adds to its bundle and
 passes as `metal_library`. `swift/` is a Swift package over that framework.

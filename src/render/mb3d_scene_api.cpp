@@ -45,6 +45,7 @@ struct MB3DScene {
 
 struct MB3DCancel {
     std::atomic<bool> requested{false};
+    std::chrono::steady_clock::time_point requested_at{};
     std::mutex mutex;
     mb3d::RenderControlHandle active;
 };
@@ -1006,6 +1007,7 @@ MB3DCancel* mb3d_cancel_create(void) { try { return new MB3DCancel; } catch (...
 void mb3d_cancel_request(MB3DCancel* cancel) {
     if (!cancel) return;
     std::lock_guard<std::mutex> lock(cancel->mutex);
+    if (mb3d::traceMetal() && !cancel->requested) cancel->requested_at = std::chrono::steady_clock::now();
     cancel->requested = true;
     if (cancel->active) cancel->active->cancel();
 }
@@ -1019,7 +1021,8 @@ void mb3d_cancel_destroy(MB3DCancel* cancel) { delete cancel; }
 static MB3DRenderStatus renderScene(const MB3DScene* scene, const MB3DRenderRequest* request,
                                     MB3DCancel* cancel, MB3DFrameCallback callback, void* user,
                                     char* error, size_t error_size,
-                                    const char* library, mb3d::native_metal::RenderSession* session) {
+                                    const char* library, mb3d::native_metal::RenderSession* session,
+                                    const unsigned char* cells = nullptr, size_t cellCount = 0) {
     if (!scene || !request || !callback) {
         setError(error, error_size, "scene, request and callback are required");
         return MB3D_RENDER_FAILED;
@@ -1094,6 +1097,7 @@ static MB3DRenderStatus renderScene(const MB3DScene* scene, const MB3DRenderRequ
             options.width_override = plan[index].width;
             options.height_override = plan[index].height;
             options.thread_count = request->thread_count;
+            options.pixel_jitter = true;
             options.resource_root = scene->resource_root;
             options.native_metal_outline_formulas = request->quick_pipelines != 0;
             mb3d::BackendOptions backend;
@@ -1104,6 +1108,8 @@ static MB3DRenderStatus renderScene(const MB3DScene* scene, const MB3DRenderRequ
                 options.lattice_stride = request->lattice_stride;
                 options.lattice_x = request->lattice_x;
                 options.lattice_y = request->lattice_y;
+                options.preview_cells = cells;
+                options.preview_cell_count = cellCount;
                 backend.prefer_general_metal = true;
             }
             if (hasLibrary) backend.metal_library = library;
@@ -1195,7 +1201,24 @@ static MB3DRenderStatus renderScene(const MB3DScene* scene, const MB3DRenderRequ
                     mb3d::RenderWorkMeterScope meter(&dispatched);
                     mb3d::RenderCancelScope stop(!cpu && cancel ? &cancel->requested : nullptr);
                     ActiveControl active(cancel, options.control ? options.control : backend.cpu_fallback_control);
+                    mb3d::CommandTrace trace;
+                    const bool diagnose = !cpu && mb3d::traceMetal();
+                    mb3d::CommandTraceScope tracing(diagnose ? &trace : nullptr);
                     result = mb3d::RenderWithBackend(header, addon, options, backend);
+                    if (diagnose) {
+                        double cancelMs = -1;
+                        if (cancel && cancel->requested) {
+                            std::lock_guard<std::mutex> lock(cancel->mutex);
+                            cancelMs = std::chrono::duration<double,std::milli>(
+                                std::chrono::steady_clock::now()-cancel->requested_at).count();
+                        }
+                        std::fprintf(stderr, "MB3D pass=%s size=%dx%d lattice=%d,%d,%d ok=%d session_ms=%.2f "
+                            "pipeline_ms=%.2f commands=%llu peak=%s threads=%llu gpu_ms=%.2f max_wait_ms=%.2f cancel_ms=%.2f\n",
+                            preview?"preview":calibration?"calibration":"final",plan[index].width,plan[index].height,
+                            request->lattice_stride,request->lattice_x,request->lattice_y,int(result.render.success),
+                            trace.session_ms,trace.pipeline_ms,(unsigned long long)trace.commands,trace.kernel,
+                            (unsigned long long)trace.peak_threads,trace.peak_ms,trace.peak_wait_ms,cancelMs);
+                    }
                 }
                 seconds = elapsed();
                 running.store(false);
@@ -1394,6 +1417,7 @@ MB3DRenderStatus mb3d_scene_admits(const MB3DScene* scene, const MB3DRenderReque
         options.width_override = width;
         options.height_override = height;
         options.thread_count = request->thread_count;
+        options.pixel_jitter = true;
         options.resource_root = scene->resource_root;
         options.precision = mb3d::PrecisionMode::Native;
         options.admission_only = true;
@@ -1463,6 +1487,40 @@ MB3DRenderStatus mb3d_renderer_render(MB3DRenderer* renderer, const MB3DScene* s
     }
     return renderScene(scene, request, cancel, callback, user, error, error_size,
                        renderer->library.empty() ? nullptr : renderer->library.c_str(), renderer->session);
+}
+
+MB3DRenderStatus mb3d_renderer_render_cells(MB3DRenderer* renderer, const MB3DScene* scene,
+    const MB3DRenderRequest* request, const unsigned char* offsets, size_t count,
+    MB3DCancel* cancel, MB3DFrameCallback callback, void* user, char* error, size_t error_size) {
+    if (!renderer || !request || !offsets || request->quality != MB3D_QUALITY_PREVIEW ||
+        request->backend != MB3D_BACKEND_METAL || request->lattice_stride != 4 ||
+        request->lattice_x || request->lattice_y || request->width < 2 || request->width > 192 ||
+        request->height < 2 || request->height > 192 ||
+        count != size_t((request->width + 3) / 4) * ((request->height + 3) / 4)) {
+        setError(error, error_size, "Expected one site per 4x4 cell of a Metal preview up to 192 px");
+        return MB3D_RENDER_FAILED;
+    }
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    return renderScene(scene, request, cancel, callback, user, error, error_size,
+                       renderer->library.empty() ? nullptr : renderer->library.c_str(), renderer->session,
+                       offsets, count);
+#else
+    setError(error, error_size, "Cell sampling needs the sliced Metal SDK");
+    return MB3D_RENDER_UNSUPPORTED;
+#endif
+}
+
+int mb3d_scene_frame_projection(const MB3DScene* scene, int width, int height,
+                                MB3DFrameProjection* projection) {
+    if (!scene || !projection || width < 1 || height < 1 || width > 4096 || height > 4096) return 0;
+    try {
+        TMandHeader10 header = scene->header;
+        applyVolume(*scene, header);
+        const mb3d::reprojection::View view(header, width, height);
+        if (!view.valid || !std::isfinite(view.zMultiplier)) return 0;
+        *projection = {view.step, view.fan, view.planarZ, 1 / view.zMultiplier, view.step / view.zCorrection};
+        return 1;
+    } catch (...) { return 0; }
 }
 
 double mb3d_scene_reproject_frame(const MB3DScene* from, const MB3DScene* to,

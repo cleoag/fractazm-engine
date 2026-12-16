@@ -30,6 +30,7 @@ struct RenderPlanRequest {
     bool ordered_carried_state=false;
     // Every stride-th pixel of the width x height frame; see Lattice.
     Lattice lattice;
+    bool pixel_jitter=false;
 };
 struct RenderPlanStage {std::string name,status,reason;};
 struct PreparedRenderPlan {

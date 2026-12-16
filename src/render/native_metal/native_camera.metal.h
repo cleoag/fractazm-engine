@@ -6,8 +6,8 @@ inline bool valid_camera(constant Params& p){
     if(p.version!=Version||p.optic>2||!p.full_width||!p.full_height||!p.width||!p.height||
        p.full_width>MaxExtent||p.full_height>MaxExtent||p.width>MaxExtent||p.height>MaxExtent||
        p.left< -3||p.top< -3||p.left>520192||p.top>520192||p.stride_extra>15u||(p.cut_options&~0x77u)||
-       p.origin[3]!=0||p.cut[3]!=0||!isfinite(p.primary_planar_z)||!isfinite(p.paint_planar_z))return false;
-    for(uint i=0;i<3;++i){if(!isfinite(p.origin[i])||!isfinite(p.cut[i])||p.matrix[i][3]!=0)return false;
+       p.origin_offset[3]!=0||p.origin[3]!=0||p.cut[3]!=0||!isfinite(p.primary_planar_z)||!isfinite(p.paint_planar_z))return false;
+    for(uint i=0;i<3;++i){if(!isfinite(p.origin_offset[i])||!isfinite(p.origin[i])||!isfinite(p.cut[i])||p.matrix[i][3]!=0)return false;
         for(uint j=0;j<3;++j)if(!isfinite(p.matrix[i][j]))return false;}
     return true;
 }
@@ -27,7 +27,9 @@ inline bool normalize_checked(thread float3& v,bool primary){
     }
     if(!isfinite(n)||n<=0)return false;v*=1.f/sqrt(n);return all(isfinite(v));
 }
-inline Ray camera_ray(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y,float max_length){
+inline Ray camera_ray(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y,float max_length,
+    int2 delta=int2(0),thread float3* residual=nullptr){
+    if(residual)*residual=float3(0.f);
     Ray out{};out.version=Version;
     if(!valid_camera(p)||!valid_axis(xaxis)||!valid_axis(yaxis)||x>=p.width||y>=p.height||
        !isfinite(max_length)||max_length<=0){out.fault=1;return out;}
@@ -39,7 +41,16 @@ inline Ray camera_ray(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y,flo
         if(!normalize_checked(view,true)){out.fault=4;return out;}}
     const float3 ray=(column(p,0)*view.x+column(p,1)*view.y)+column(p,2)*view.z;
     float3 start=float3(p.origin[0],p.origin[1],p.origin[2]);
-    if(p.optic!=2)start=(column(p,0)*float(screen_x(p,x))+column(p,1)*float(screen_y(p,y)))+start;
+    if(p.optic!=2){
+        const float3 low(p.origin_offset[0],p.origin_offset[1],p.origin_offset[2]);
+        float3 xy=column(p,0)*float(screen_x(p,x)+delta.x)+column(p,1)*float(screen_y(p,y)+delta.y);
+        const bool split=any(low!=float3(0.f));
+        if(split)xy+=low;
+        const float3 next=xy+start;
+        // FastTwoSum only on axes dominated by the frame origin.
+        if(split&&residual)*residual=select(float3(0.f),xy-(next-start),abs(xy)<abs(start));
+        start=next;
+    }
     if(!all(isfinite(ray))||!all(isfinite(start))){out.fault=4;return out;}
     for(uint i=0;i<3;++i){out.direction[i]=ray[i];out.origin[i]=start[i];}
     // Exact CPU axis priority: strictly greater depth replaces the winner;
@@ -55,7 +66,7 @@ inline Ray camera_ray(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y,flo
     }
     out.cut_depth=depth;out.cut_miss=depth>max_length;return out;
 }
-inline Paint paint_view(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y){
+inline Paint paint_view(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y,int dy=0){
     Paint out{};
     if(!valid_camera(p)||!valid_axis(xaxis)||!valid_axis(yaxis)||x>=p.width||y>=p.height){out.fault=1;return out;}
     float3 view;
@@ -65,6 +76,6 @@ inline Paint paint_view(constant Params& p,Axis xaxis,Axis yaxis,uint x,uint y){
     else {view=float3(-xaxis.sine,yaxis.sine,yaxis.cosine*xaxis.cosine);
         if(!normalize_checked(view,false)){out.fault=4;return out;}}
     for(uint i=0;i<3;++i)out.direction[i]=view[i];
-    out.y_position=float(screen_y(p,y))/float(p.full_height);return out;
+    out.y_position=float(screen_y(p,y)+dy)/float(p.full_height);return out;
 }
 }

@@ -36,7 +36,9 @@ build-main/mb3d_render <scene.m3p> --backend metal --output <out.png> \
   resource. Replacement maps are labelled as selected, never as originals.
 - `--metal-library` overrides `metal_native_scene.metallib` beside the real
   executable. `--deterministic` changes the authored primary and AO jitter
-  flags: a parity control, not evidence for the unchanged scene.
+  flags for a parity control. Use `--pixel-jitter` for the public scene API's
+  first-step stream with authored flags intact. With no switch the CLI retains
+  its original task stream.
 - `--profile-json` (`mb3d.render-stage-profile.v1`) records backend, fallback
   code, stage times and `metal_execution` counters (`engine`,
   `pipeline_archive` `[hits, misses]`, `fp32_range_*`, work counters).
@@ -174,6 +176,11 @@ with contraction off. Its profile marker `[2,4,32]` is checked on every render.
 
 ### Dispatch sizes and budgets
 
+[Optional pass diagnostics](LIBRARY.md#metal-diagnostics) cover single
+commands and command batches. A grouped command reports total invocations
+across its encoders. Failed commands have no usable GPU duration and are
+excluded from the peak. The maximum wait may belong to a different command.
+
 | Work | Per command |
 |---|---|
 | Primary, speculative shadow passes, volume cells, soft-shadow and reflection pixels; DE AO | `kPixelDispatchBatch`, `kDEPixelBatch` = 262,144 pixels (reflections also by a 256 MB shade-slot budget) |
@@ -190,6 +197,130 @@ with contraction off. Its profile marker `[2,4,32]` is checked on every render.
 - Step limits: secondary rays 2^22, DE calls 2^24 per record, primary and
   shadow passes 65,536, formula work 2^28 per record. A worst-case geometric
   bound is not an admission criterion. An exhausted shadow or AO march faults.
+
+### Independent rays on iOS
+
+The standard iOS host puts at most 8192 independent primary rays or volume
+light cells in one command. Independent hard shadow passes have the same
+cap. Each ray runs to completion in the original shader. The host checks
+cancellation at command boundaries and keeps the existing ordered lanes.
+
+After an `Impacting Interactivity` error, the failed request returns without
+an image. For 30 seconds the same session limits subsequent independent
+primary rays and volume cells to 1024 per command. The independent shadow
+and distance AO limit becomes 256 pixels, the reflection limit 128 slots
+and the certified screen AO continuation limit one chunk. The caller
+decides whether to retry. These limits cannot prevent all OS interruptions
+or cap the cost of a single ray. See the [device check](../comparison/results/engine11-rc-20261216/REPORT.md).
+
+### Experimental sliced primary rays
+
+`-DMB3D_METAL_SLICED_PRIMARY=ON` selects a distinct independent primary
+kernel in the general renderer and a matching host schedule. The default
+is off. Build the host and metallib together. The shader cannot be paired
+with the other host. The 1.1 SDK candidate opts in on iOS only. See
+[local SDK builds](LIBRARY.md#building).
+
+On macOS up to 8192 independent pixels start together, with 64 steps per
+slice. The iOS scheduler starts at 8192 pixels with 16 steps. A ray crossing a
+slice boundary stores its FP32 march state, formula lane and random state. Work
+and retry counters survive in the original records. Each paused ray appends
+its original slot once to a GPU list. Two lists alternate at command fences.
+The host reads only the resulting count, checks that it never grows and
+submits that many threads. Only completed batches reach readback validation.
+The planner reserves 244 bytes for the checkpoint and two 4-byte indices
+per slot (at most 2,064,384 bytes) plus the existing status buffer.
+Cancellation and work limits apply before each submission.
+
+On iOS only, after the queue drains, a peak command above 68 ms halves
+the next batch down to 4096 pixels. Below 22 ms it doubles up to 8192.
+These are feedback thresholds. A single kernel invocation can take longer.
+The host limits independent hard and soft shadows and distance AO to
+1024 pixels, independent reflections to 256 trace slots and certified screen
+AO seed continuations to two chunks per command. The hard-shadow scan
+still runs between complete passes. Each reflection trace retains its
+matching shade pass. Ordered effects keep their lane dependencies.
+
+An error containing `Impacting Interactivity` fails the request without
+an image. For 30 seconds on that persistent session, iOS starts at 1024
+pixels and can shrink to 512 above 36 ms but cannot grow the batch. The respective effect
+caps become 256 pixels, 128 trace slots and one chunk. On macOS the short
+schedule uses 1024 pixels and 16 steps. The application owns retries.
+Other errors do not activate this policy. See the [iPad command measurements](../comparison/results/engine11-duo-20261215/REPORT.md)
+and [motion measurements](../comparison/results/progressive-motion-20261215/REPORT.md).
+
+The 65,536-step limit still spans the whole march. A step count bounds
+neither elapsed time nor the cost of an individual distance evaluation.
+The jitter probe, refinement, normals, ordered lanes, row scan,
+reflections and compilation are not split by this option. Compare scene
+work using distance calls, formula work and effect counters separately
+from dispatches and physical thread invocations.
+
+### Navigation sampling experiment
+
+The [geometry probe](../comparison/results/navigation-sampling-20261215/REPORT.md)
+compares a fixed grid, a stratified blue-noise mask, depth reprojection
+with newly exposed pixels sampled first, and a shared march per beam.
+It uses the independent primary and normal functions on two uncut
+outside views. Its kernels are separate from the SDK and sliced scheduler.
+Only measured hits from one dense view may enter its history. Sparse
+reconstruction and approximate beam starts can change silhouettes. Never
+use their output for a final frame, an export or a qualification reference.
+
+### Render Cache for motion
+
+The optional Swift module [MB3DRenderCache](../swift/Sources/MB3DRenderCache)
+projects measured preview samples on a separate Metal display queue. It
+does not change primary marching, the rendering session, frame buffers,
+work counters, export or final image. The queue compiles four small display
+kernels on first use. Warm them off the main thread.
+
+The camera transform subtracts the two eyes in FP64 before conversion to
+FP32 target pixels. Projection solves the two coupled angular equations
+or the planar inverse, excluding spherical views. A 32-bit atomic minimum
+orders exact samples before old surfaces by quantized depth, then screen
+background. The lower 18 bits select a source sample, most recent first.
+The history holds at most 262,143 samples in up to 12 layers. Movement
+starts a 650 ms expiry for stationary layers. The output is at most
+256 × 256. Equal grids use the original fill with up to five rings.
+For a finer history grid the current revision's measured rays on the
+sampling grid win at their rounded output positions. Direct coverage for
+choosing a new stride-four offset counts only those positions, including
+any occupied by older projected samples. Reuse counts the entire output
+before filling. Each empty pixel searches up to 14 square rings and uses
+inverse squared distance weights on the first occupied ring and the next
+if available. No filled pixel enters the history.
+Over 2% remaining holes, unsupported cameras or display failures discard
+the projection. The renderer's own failures retain their usual handling.
+
+The [motion comparison](../comparison/results/render-cache-20261215/REPORT.md)
+measures visible updates separately from newly rendered geometry.
+The [independent grid comparison](../comparison/results/independent-history-20261215/REPORT.md)
+also measures the effect of keeping the output at 192 px during zoom.
+
+### Adaptive ray selection for previews
+
+The optional sliced SDK can use a separate offset for each 4 × 4 cell
+of a preview up to 192 × 192. The display queue finds the distance to
+the nearest directly projected sample around each candidate, in sampling
+grid units. The search radius is at most six history pixels. The score
+caps squared distance at five, adds one for a hole near a discontinuity
+in projected depth buckets, and varies ties by cell, site and revision.
+Only original winners enter this decision. The plan describes the last
+completed projection and can lag the camera by the next input.
+
+The host binds a flag and at most 2,304 offset bytes per dispatch.
+The resource plan uses complete primary and paint axis tables while
+the pixel allocation stays compact. The jitter probe, sliced primary
+pass and colour pass check the selected site before indexing the axes.
+Ray origin, direction, vertical shading and positioned lights follow
+that site. Seeds follow compact task order as for other sparse previews.
+The sliced camera marker differs from older libraries. Independent
+primary lanes without postprocessing are required. The surface,
+range and work checks still apply to every allocated record.
+
+The [motion and quality comparison](../comparison/results/adaptive-cells-20261215/REPORT.md)
+separates preview sampling from final lighting and display downscaling.
 
 ### Ownership and parallelism
 
@@ -215,11 +346,19 @@ the rest keeps the CPU's logical task order.
   iteration improves the 65535 entry minimum, and counts `difs_carried_reads`.
   Any counted read discards the frame, checked right after the primary stage,
   and renders it again in CPU order on the GPU (`ordered_carried_state`).
-- Random first step (`iOptions` bit 0): a probe kernel marks marching pixels, a
-  bounded GPU prefix scan with exact integer LCG jumps (`seed_scan_*`) derives
-  each entering seed in task order, and the device faults unless each exit seed
-  equals its successor's entering seed. Task `t` starts at
-  `PasLcgInitFromThread(t+1)`; CPU and GPU comparisons use the same `--threads`.
+- Random first step (`iOptions` bit 0). The scene API and CLI
+  `--pixel-jitter` use the MB3D_DETRNG distance stream on CPU and GPU.
+  For full camera pixel (x,y), start at `y * full_width + x` modulo 2³²,
+  advance the Pascal LCG once for the entering seed and again on the
+  first march step. Use the low 31 bits for its length. Mode 4 computes
+  it on the device, including lattice and selected cell offsets. A resumed
+  ray keeps its cursor. This needs no probe, seed buffer per pixel or
+  scan. The separate step-count draw still comes from the logical task.
+  Ordered formula lanes retain their state. The default CLI stream starts
+  task t at `PasLcgInitFromThread(t+1)`. For independent rays a probe marks
+  marching pixels, a bounded GPU prefix scan (`seed_scan_*`) derives their
+  entering seeds and each exit must match its successor's entering seed.
+  CPU and GPU comparisons use the same `--threads`.
 
 ### Navigation preview sessions
 
@@ -340,7 +479,7 @@ weakened to pass a smoke check.
   stopped improving ends the search uncounted; a falling minimum still counts.
 - **Gradient recovery needs a proof.** An overflowing radius difference may
   certify the existing minimum only through an explicit conservative bound at an
-  executed radius update (numerical-gradient policy 4), per orbit, counted for
+  executed radius update (retained in numerical-gradient policy 9), per orbit, counted for
   successful queries (`gradient_range_clamps <= de_calls`), never carried on. An
   infinite denominator alone proves nothing; the derivative is never saturated.
 - **Genuine overflow stays on CPU** (see the classes below); a GPU path needs a
@@ -414,6 +553,111 @@ weakened to pass a smoke check.
 
 Native CPU uses binary64, Native Metal binary32; a difference is allowed only
 when explained, and nothing here is CPU/Pascal parity.
+
+The [small-frame diagnostics](../comparison/results/adaptive-cells-20261215/REPORT.md)
+leave BenesiPine2 and Gold Filigree OPEN. The camera shift alone does
+not explain the hit-mask differences. Keep per-lattice screen AO and
+display downscaling separate from FP32 comparisons.
+
+The [139-scene gallery comparison](../comparison/results/gallery-pascal-20261215/REPORT.md)
+leaves Moss Cube and Emerald Spires OPEN. A small camera shift does not
+explain the Metal error. Substituting CPU normals and ambient shadow at
+common hits during offline paint replay isolates most of the Moss Cube
+difference. This diagnostic is outside the Metal render. The [shared CPU and Metal fixes](../comparison/results/engine11-quality-20261215/REPORT.md)
+address CantorIFS and object-relative lighting independently of FP32.
+
+**Numerical gradient policy 9.** The displacement rule from policy 5 remains in force. The orbit can mix a near-zero axis with
+much larger components. Although a displacement of eight ULPs is representable
+on its own axis, the subtraction of the two FP32 orbit radii can lose most of
+its significant bits. For Julia or single-slot programs, let M be the largest
+absolute point coordinate capped at four times the second largest. For a
+requested h, the additional shared displacement floor is
+`clamp(M * 2^-16 - 4h, 0, 64h)`. The per-axis floor of eight upward intervals,
+actual-displacement normalization, gradient retry and range proof still apply.
+This changes numerical DE queries, including those in the march and AO. It
+adds no sample sites. Multi-slot non-Julia programs keep the previous stencil.
+The wider displacement can perturb later formulas through the varying constant
+and caused visible error in Blue Grapes. The [gallery diagnostics](../comparison/results/engine11-quality-20261215/REPORT.md)
+show improved Moss Cube normals, residual surface error and a small Box Land
+regression.
+
+Since policy 6, the primary march and distance refinement reconstruct points with
+`fma(ray, depth, origin)` to reduce accumulated coordinate error. Paired
+normal and tangent probes start independently from their centre. The six-point
+normal accumulates the Z, X and Y slopes by shifting the whole vector and
+then permuting it to XYZ. Indexed component stores lost raw X or Y values
+in [iPhone repeats](../comparison/results/engine11-normal-20261215/REPORT.md)
+before packing. The sample count and authored smoothing radius are unchanged.
+DE logarithms and the final stop correction use range reduction and an odd polynomial in
+FP32. MagVsXYZabs also uses reduced first-quadrant atan2, a half-period
+cosine and exact exponent identities for 1.25 and 2. Other arguments use
+the library functions. The gradient marker rejects an older shader.
+
+Since policy 7 the renderer limits cancellation when computing a six-point normal by
+subtracting numerical distance estimates. Only unsmoothed Julia Hybrid3D normals on DE
+with a single program use this rule. The six off-centre calls use at least
+twice the requested inner displacement. The outer offset in pixels has a
+floor of 1.5 times the shared span divided by h and multiplied by the nominal
+DE step in pixels, capped by construction at 0.384 pixel since policy 8.
+Policy 7 used twice the span, up to 0.512 pixel. The centre, ray
+march, AO queries, direct orbit normals and explicit smoothing stencils
+keep their previous steps. This can increase angular errors at sharp edges.
+
+For analytic DE scenes with a non-spherical camera, excluding dIFS, the
+frame constants carry the FP32 rounding residual of the origin when at
+least one coordinate is 2^16 step widths or more from zero. Camera Params now occupies 144 bytes. Primary rays add that
+residual to the screen displacement before adding the origin. Where the
+origin dominates the displacement, the remaining rounding error is added
+to the depth term with FMA before reconstructing the point. Other components
+keep the direct FMA. Both terms use FP32 on the GPU. MagVsXYZabs reduces
+atan2 near the diagonal before division when the sum cannot overflow, and
+includes the residual of the rounded π/4 and π/2 constants.
+See the [three-device comparison](../comparison/results/engine11-four-20261215/REPORT.md)
+for changes in fine detail and the five Mac regressions.
+
+Policy 8 also corrects the reduced atan2 quotient with an FMA residual.
+MagVsXYZabs combines angle scaling, bias and cosine reduction on the
+first half-period for absolute scales up to four. ABoxPlatinumB uses
+the equivalent piecewise fold for bounded, nonnegative fold thresholds.
+This avoids subtracting two nearly equal offsets inside the box.
+
+For a single unrotated Julia Mandalex in slot zero with analytic 3D DE
+and nonnegative fold, the orbit keeps a local FP32 residual through
+linear pulls, box folds, inversion and translation. The pull coefficient
+includes the rounding residual of the saved parameter. Primary rays
+reconstruct the point residual at the first DE call, along the march and
+on resume when the camera offset is active. The six axial normal samples
+each reconstruct their own residual from the centre and the signed offset.
+Other normal stencils still clear it. A small change in the position can
+change the linear pull branch and the gradient even at equal packed depth.
+
+Policy 9 carries an FP32 coordinate residual across MagVsXYZabs and
+_recFold in an ordinary two-slot non-Julia Hybrid3D orbit. The selected
+path requires power 5/4, no phase shift, unit Y/Z multipliers, bounded
+axioms, integer folds with half scale and direct wrapper results. It
+corrects the polar angle, successive square roots and sine before
+combining the constant. The sum and difference in the fold cancel one
+coordinate each. Outside the residual domain the original expressions
+apply and the residual is cleared. Other hybrids retain their own paths.
+The gradient displacement, escape limits and retry policy are unchanged.
+
+For _PolyFolding, _PolyFold-sym, _SinY, _invtorical and internal Aexion C,
+reduce circular functions to a quadrant for finite arguments up to
+8192 radians in magnitude. The larger arguments retain platform reduction.
+Sector selection and Aexion C use a common reduced atan2. The fourth power
+of the squared radius for power 8 is two squares. This reduces differences
+between Apple GPU families but can move individual pixels farther from
+Pascal. See [gallery, normal and colour diagnostics](../comparison/results/engine11-duo-20261215/REPORT.md).
+The evidence covers small static frames only.
+
+The [device investigation](../comparison/results/engine11-remaining-20261215/REPORT.md)
+isolates variations in the low bits of transcendental results between
+M1 and M4 Pro. Repeated orbits can amplify them into different hit depths
+before lighting. The controlled Emerald Spires comparison preserves depths
+across those devices with the new functions. Other formulas can still differ.
+Relative to Pascal, Starfish Cathedral remains sensitive to the colour
+gradient, and Moss Cube, Emerald Spires and Golden Temple to normals and
+ambient shadow. These binary32 differences remain OPEN.
 
 ### Classifying a difference
 

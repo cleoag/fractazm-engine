@@ -28,8 +28,7 @@ int main(int argc,char** argv){try{
     // except diffuse, light and background maps: general Native camera color and
     // its reflection material sample them, and a missing file keeps the loader's
     // inactive state.
-    for(auto render:{RenderNativeMetal,native_metal::RenderGeneralNativeMetal})for(int kind=0;kind<13;++kind) {
-        const bool general=render==native_metal::RenderGeneralNativeMetal;
+    for(bool general:{false,true})for(int kind=0;kind<13;++kind) {
         auto h=file.header;auto addon=file.addon;
         if(kind==1){h.Light.bColorMap=55;h.Light.Lights[1].AdditionalByteEx=0;}
         if(kind==2){h.Light.bColorMap=97;h.Light.Lights[1].AdditionalByteEx=6;}
@@ -39,7 +38,8 @@ int main(int argc,char** argv){try{
         if(kind==11){h.Light.Lights[5].Loption=2;h.Light.Lights[5].LightMapNr=0;}
         if(kind==12){h.Light.bColorMap=55;h.Light.Lights[1].AdditionalByteEx=0;h.bCalcSRautomatic|=1;}
         const auto before=h;const auto beforeAddon=addon;
-        const auto result=render(h,addon,options,missing.string());
+        const auto result=general?native_metal::RenderGeneralNativeMetal(h,addon,options,missing.string())
+                                 :RenderNativeMetal(h,addon,options,missing.string());
         const bool required=!general&&((kind>0&&kind<10)||kind==12);
         check(result.status==(required?NativeMetalStatus::Unsupported:NativeMetalStatus::Unavailable),
             "Entry-point resource admission mismatch");

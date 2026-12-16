@@ -134,6 +134,15 @@ struct Metal {
     uint64_t pipelineArchiveHits=0,pipelineArchiveMisses=0;
     // GPU execution time and count of the commands this driver waited for.
     double gpuMs=0;uint64_t gpuCommands=0;
+    void traceCommand(id<MTLCommandBuffer> command, id<MTLComputePipelineState> pipeline,
+                      uint64_t count, Clock::time_point submitted) const {
+        if(!command_trace)return;
+        auto it=pipelineNames.find((__bridge const void*)pipeline);
+        const char* name=!pipeline?"grouped":it==pipelineNames.end()?"unknown":it->second.c_str();
+        bool ok=command.status==MTLCommandBufferStatusCompleted;
+        command_trace->record(name,count,ok?(command.GPUEndTime-command.GPUStartTime)*1000:-1,
+                              elapsed(submitted),ok?0:command.error?long(command.error.code):-1);
+    }
     void noteCommand(double ms){gpuMs+=ms;++gpuCommands;}
     DispatchObserver observer;
     std::shared_ptr<CachedNativeLibrary> reusableLibrary;
@@ -204,9 +213,9 @@ struct Metal {
         if(reusableLibrary) {
             std::string key=pipelineKey(name);
             auto result=reusableLibrary->pipelines.get(key,[&]{auto r=std::make_shared<CachedPipeline>();r->value=compilePipeline(name,&key);return r;});
-            pipelineCreationMs+=elapsed(start);pipelineNames[(__bridge const void*)result->value]=name.UTF8String;return result->value;
+            pipelineCreationMs+=elapsed(start);if(command_trace)command_trace->pipeline_ms=pipelineCreationMs;pipelineNames[(__bridge const void*)result->value]=name.UTF8String;return result->value;
         }
-        auto result=compilePipeline(name);pipelineCreationMs+=elapsed(start);pipelineNames[(__bridge const void*)result]=name.UTF8String;return result;
+        auto result=compilePipeline(name);pipelineCreationMs+=elapsed(start);if(command_trace)command_trace->pipeline_ms=pipelineCreationMs;pipelineNames[(__bridge const void*)result]=name.UTF8String;return result;
     }
     id<MTLComputePipelineState> compilePipeline(NSString* name,const std::string* archiveKey=nullptr) {
         NSError* error=nil;id<MTLFunction> function=[library newFunctionWithName:name];
@@ -330,7 +339,10 @@ struct Metal {
         NSUInteger tw=pipeline.threadExecutionWidth;
         NSUInteger th=height==1?1:std::min<NSUInteger>(4,pipeline.maxTotalThreadsPerThreadgroup/tw);
         [encoder dispatchThreads:MTLSizeMake(width,height,1) threadsPerThreadgroup:MTLSizeMake(tw,th,1)];
-        [encoder endEncoding];[command commit];[command waitUntilCompleted];
+        [encoder endEncoding];
+        const auto submitted=Clock::now();
+        [command commit];[command waitUntilCompleted];
+        traceCommand(command,pipeline,uint64_t(width)*height,submitted);
         require(command.status==MTLCommandBufferStatusCompleted,command.error?command.error.description.UTF8String:"GPU command failed");
         require(command.GPUEndTime>=command.GPUStartTime&&command.GPUStartTime>0,"GPU timestamps unavailable");
         afterDispatch();
@@ -419,6 +431,7 @@ static double dispatchStage(Metal& m,id<MTLComputePipelineState> pipeline,
     [e endEncoding];
     const auto submitted=std::chrono::steady_clock::now();
     [c commit];[c waitUntilCompleted];
+    m.traceCommand(c,pipeline,uint64_t(count)*height,submitted);
     if(c.status!=MTLCommandBufferStatusCompleted){
         // Which command the device gave up on, and after how long: the system
         // stops commands that hold the GPU for too long.

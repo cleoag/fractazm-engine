@@ -77,8 +77,10 @@ public:
         require(!failed_,"Native command batch already failed");
         if(!pending_dispatches_){operation.succeeded=true;return;}
         poll_();
+        const auto submitted=std::chrono::steady_clock::now();
         [command_ commit];
         [command_ waitUntilCompleted];
+        metal_.traceCommand(command_,nil,pending_invocations_,submitted);
         auto command=command_;
         const auto dispatches=pending_dispatches_;
         const auto invocations=pending_invocations_;

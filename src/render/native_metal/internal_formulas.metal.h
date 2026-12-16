@@ -136,20 +136,23 @@ inline bool native_internal_formula_step(thread NativeFormulaState& o,
         break;}
     case 9:{if(!native_formula_selector_selected(kInternalFormulaSelector|9u)){fault.code=UnsupportedFormula;return false;}
         float power=s.negative_params[1],r=y*y+(x*x+z*z);
-        float th=atan2(sqrt(x*x+z*z),y)*power,ph=atan2(z,x)*power;
-        r=pow(r,.5f*power);v=float3(cos(th)*cos(ph)*r,cos(th)*sin(ph)*r,sin(th)*r*s.negative_params[2])+j;
+        float th=mb3d_fp32::polar(sqrt(x*x+z*z),y)*power,ph=mb3d_fp32::polar(z,x)*power;
+        r=power==8.f?(r*r)*(r*r):pow(r,.5f*power);
+        const float2 t=mb3d_fp32::circular(th),p=mb3d_fp32::circular(ph);
+        v=float3(t.y*p.y*r,t.y*p.x*r,t.x*r*s.negative_params[2])+j;
         if(internal_i32(s,-28)){
             float power_c=internal_i32(s,-52)?length(v-j):s.negative_params[4];
             r=length(j);int mode=internal_i32(s,-56);float3 q=(mode&16)?v-j:j,original=q;
             if(mode&8){float tmp=q.y;q.y=q.x;q.x=tmp;}
             float xz=sqrt(q.z*q.z+q.x*q.x);
-            th=(mode&1)?atan2(q.y,xz):atan2(xz,q.y);ph=(mode&2)?atan2(q.x,q.z):atan2(q.z,q.x);
+            th=(mode&1)?mb3d_fp32::polar(q.y,xz):mb3d_fp32::polar(xz,q.y);ph=(mode&2)?mb3d_fp32::polar(q.x,q.z):mb3d_fp32::polar(q.z,q.x);
             if(mode&4){float tmp=th;th=ph;ph=tmp;}
             float cond=original.x;
             if(mode&4)cond=(mode&8)?original.y:original.z;else if(mode&2)cond=(mode&8)?original.z:original.y;
             if(internal_i32(s,-32) && !(as_type<uint>(cond)&0x80000000u))ph=-ph;
             ph*=power_c;th*=power_c;
-            o.j[0]=cos(th)*cos(ph)*r;o.j[1]=cos(th)*sin(ph)*r;o.j[2]=sin(th)*r*s.negative_params[5];
+            const float2 tc=mb3d_fp32::circular(th),pc=mb3d_fp32::circular(ph);
+            o.j[0]=tc.y*pc.y*r;o.j[1]=tc.y*pc.x*r;o.j[2]=tc.x*r*s.negative_params[5];
         }break;}
     default:fault.code=UnsupportedFormula;return false;
     }

@@ -423,9 +423,9 @@ typedef struct {
  * sizes), with two differences that make the assembled picture close to the
  * whole frame but not identical to it: screen-space ambient occlusion compares
  * a pixel with its neighbours on the lattice, s pixels apart, and stages that
- * carry state from pixel to pixel (hard-shadow shortcuts, dithering, the
- * random first step) carry it along the lattice. A frame for export is
- * rendered whole.
+ * carry state from pixel to pixel (hard-shadow shortcuts, dithering) carry
+ * it along the lattice. First-step distance jitter uses the full pixel
+ * address. A frame for export is rendered whole.
  *
  * Refused (MB3D_RENDER_UNSUPPORTED): the CPU backend, scenes using
  * Z-buffer normals, or FINAL with depth of field (these need full-frame neighbours),
@@ -502,12 +502,35 @@ MB3DRenderStatus mb3d_scene_admits(const MB3DScene* scene, const MB3DRenderReque
 
 MB3DRenderer* mb3d_renderer_create(const char* metal_library, char* error, size_t error_size);
 void mb3d_renderer_destroy(MB3DRenderer* renderer);
+
+/** Sliced Metal preview only. Supply a stride-4 lattice at (0,0) and one
+ * byte dx+4*dy per 4x4 cell in row order, including partial edge cells.
+ * Each selected site must lie inside the grid (2...192 per axis).
+ * Output is ceil(width/4) by ceil(height/4) in the same cell order.
+ * Offsets are borrowed until return. No final or CPU rendering. */
+MB3DRenderStatus mb3d_renderer_render_cells(MB3DRenderer* renderer, const MB3DScene* scene,
+    const MB3DRenderRequest* request, const unsigned char* offsets, size_t count,
+    MB3DCancel* cancel, MB3DFrameCallback callback, void* user, char* error, size_t error_size);
+
 MB3DRenderStatus mb3d_renderer_render(MB3DRenderer* renderer, const MB3DScene* scene,
                                       const MB3DRenderRequest* request, MB3DCancel* cancel,
                                       MB3DFrameCallback callback, void* user,
                                       char* error, size_t error_size);
 
 /* ---- Motion between rendered frames ------------------------------------- */
+
+/** Parameters for projecting a delivered frame on the display GPU.
+ * Use the full target size even for a sparse lattice. planar_z is zero
+ * for angular rays. For a foreground depth d the distance from the start
+ * plane along the unit ray is ((1+(8388224-256*d)*inverse_z_mul)^2-1)
+ * times depth_scale. The scene and its camera must match the render.
+ * Returns 0 for an unsupported view or invalid size. */
+typedef struct {
+    double step, fan, planar_z, inverse_z_mul, depth_scale;
+} MB3DFrameProjection;
+
+int mb3d_scene_frame_projection(const MB3DScene* scene, int width, int height,
+                                MB3DFrameProjection* projection);
 
 /**
  * Redraw a delivered frame as another camera would see the same surface, so an

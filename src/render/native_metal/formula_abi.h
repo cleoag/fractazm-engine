@@ -117,6 +117,10 @@ struct NativeResources {
     // only the camera primary kernels bind it, so other kernels fail closed.
     constant NativeVolumeLight* volume;
     device const float* volume_map;
+    float3 ray_offset; // low part of the current primary origin
+    float3 point_error; // residual of the current primary point
+    thread float3* orbit_error; // local to one compensated orbit
+    bool normal_probe; // nested numerical derivative, scoped to six samples
 };
 #else
 static_assert(sizeof(float) == 4);

@@ -19,6 +19,15 @@ slicing. The Pascal GUI, editors, animation and export are not ported.
 | Pascal reference | `mb3d/` | Immutable original sources, scenes, maps and formulas |
 | Checks and evidence | `tests/`, `comparison/` | Tests, scenes, verification tools and recorded results |
 
+## Fractazm repositories
+
+This is [engine development](https://github.com/cleoag/fractazm-engine-dev).
+The [app](https://github.com/cleoag/fractazm-app), [SDK distribution](https://github.com/cleoag/fractazm-sdk)
+and [website](https://github.com/cleoag/fractazm-site) have separate histories.
+[Public engine source](https://github.com/cleoag/fractazm-engine) contains
+release snapshots. See [Apple integration](docs/LIBRARY.md#building) for the
+pinned SDK and local builds.
+
 ## Quick start
 
 Apple Silicon, CPU and Metal:
@@ -30,8 +39,8 @@ python3 scripts/bootstrap_arm64.py --output comparison/runs/my-check
 Windows x64, from a Visual Studio developer environment:
 
 ```powershell
-git clone --config core.autocrlf=false --branch main https://github.com/cleoag/mb3d_cpp_port.git
-cd mb3d_cpp_port
+git clone --config core.autocrlf=false --branch main https://github.com/cleoag/fractazm-engine-dev.git fractazm-engine
+cd fractazm-engine
 python scripts/bootstrap_windows.py --jobs 4
 ```
 

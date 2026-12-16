@@ -25,7 +25,7 @@ struct NativeAOResult {
 NativeAOResult RunNativeScreenAO(metal_exact::gpu::Metal& metal,
     const NativeAOPreparation& preparation,id<MTLBuffer> input,
     std::uint64_t allocation_budget,const native_metal::ScreenAOExecutionPolicy&,
-    const std::function<void()>& poll);
+    const std::function<void()>& poll,std::uint32_t maxSeedChunks=8);
 NativeAOResult RunNativeDistanceAO(metal_exact::gpu::Metal& metal,
     const mb3d_native_ao::DEParams& preparation,const ExactScene& scene,
     const mb3d_native::NativeFormulaProgram& program,const mb3d_native::NativeFormulaProgram* second_part,
@@ -33,5 +33,5 @@ NativeAOResult RunNativeDistanceAO(metal_exact::gpu::Metal& metal,
     id<MTLBuffer> input,id<MTLBuffer> map_descriptors,id<MTLBuffer> map_pixels,
     std::uint32_t map_count,std::uint32_t map_elements,
     std::uint64_t allocation_budget,const native_metal::DistanceAOExecutionPolicy&,
-    const std::function<void()>& poll);
+    const std::function<void()>& poll,std::uint32_t maxPixelBatch=mb3d_native_ao::kDEPixelBatch);
 }

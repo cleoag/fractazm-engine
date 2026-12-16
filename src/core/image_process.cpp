@@ -37,13 +37,13 @@ static const float cSP3[25] = {
 
 // Port of Pascal doAA from ImageProcess.pas lines 370-525.
 // Pascal operates on 4-byte/pixel bitmaps (BGRA); our C++ buffers are 3 bytes/pixel (RGB).
-// fullBuf: full-resolution RGB buffer (Hwidth*Scale * Hheight*Scale * 3)
+// fullWidth includes any incomplete group of input pixels at the right edge.
 // outBuf: downsampled RGB buffer (Hwidth * Hheight * 3)
 // Hwidth, Hheight: output (half) dimensions
 // Scale: 2 or 3
 // Sharpen: 0-3
 static void doAA(const uint8_t* fullBuf, uint8_t* outBuf,
-                 int Hwidth, int Hheight, int Scale, int Sharpen) {
+                 int fullWidth, int Hwidth, int Hheight, int Scale, int Sharpen) {
     int n = Scale * 8;
     int filterLen = (Scale == 2) ? 17 : 25;
 
@@ -63,7 +63,7 @@ static void doAA(const uint8_t* fullBuf, uint8_t* outBuf,
             aLP[i] = cLP3[i] + sSh * cSP3[i];
     }
 
-    int fullStride = Hwidth * Scale * 3; // bytes per row in full-res buffer
+    const size_t fullStride = static_cast<size_t>(fullWidth) * 3; // bytes per row in full-res buffer
     int halfStride = Hwidth * 3;         // bytes per row in intermediate/output buffer
 
     // Intermediate buffer: Hwidth * 3 bytes wide, Hheight * Scale rows tall
@@ -280,7 +280,7 @@ uint8_t* SdoAA(const uint8_t* fullBuffer, int fullWidth, int fullHeight,
     std::unique_ptr<uint8_t[]> result(new uint8_t[Hwidth * Hheight * 3]);
     std::memset(result.get(), 0, Hwidth * Hheight * 3);
 
-    doAA(fullBuffer, result.get(), Hwidth, Hheight, imageScale, sharpen);
+    doAA(fullBuffer, result.get(), fullWidth, Hwidth, Hheight, imageScale, sharpen);
 
     return result.release();
 }

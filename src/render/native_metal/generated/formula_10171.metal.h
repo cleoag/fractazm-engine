@@ -44,14 +44,11 @@ constant constexpr unsigned int FORMULA_CANTORIFS = 10171;
 
 }
  s1 = - s1;
- float f0 = s0;
- float f1 = s1;
- float f2 = C;
- FormulaVec3 b_vec = R2 * FormulaVec3 ( f0 , f1 , f2 );
+ FormulaVec3 b_vec = R2 * FormulaVec3 ( s1 , s0 , C );
  de = de * Scale;
  float k = Scale - 1.0f;
- float out_x = b_vec . x * Scale - k * CScaleX;
- float out_y = b_vec . y * Scale - k * CScaleY;
+ float out_x = b_vec . y * Scale - k * CScaleX;
+ float out_y = b_vec . x * Scale - k * CScaleY;
  float out_z = b_vec . z * Scale - k * CScaleZ;
  return FormulaVec3 ( out_x , out_y , out_z );
 

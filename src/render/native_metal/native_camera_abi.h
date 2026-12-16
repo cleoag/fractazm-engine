@@ -18,6 +18,7 @@ struct Params {
     // s-th pixel of the full frame, starting at (left, top).
     float primary_planar_z,paint_planar_z; U32 cut_options,stride_extra;
     float origin[4];
+    float origin_offset[4]; // frame-constant rounding residual for deep zoom
     float matrix[3][4]; // original column-major Vgrads, scaled by StepWidth
     float cut[4];
 };
@@ -38,7 +39,7 @@ struct CutSurface { U32 fault,depth; I32 normal[3]; U32 reserved[3]; };
 struct DepthPacking { float z_corr,z_mul; U32 reserved[2]; };
 }
 #ifndef __METAL_VERSION__
-static_assert(sizeof(mb3d_camera::Params)==128);
+static_assert(sizeof(mb3d_camera::Params)==144);
 static_assert(sizeof(mb3d_camera::Axis)==16);
 static_assert(sizeof(mb3d_camera::Ray)==64);
 static_assert(sizeof(mb3d_camera::Paint)==32);

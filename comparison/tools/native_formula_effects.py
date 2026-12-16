@@ -947,6 +947,8 @@ def run(root, output, jobs, ids, keep):
         internals = []
     math_path = root / NATIVE / "formula_math.metal.h"
     math_sha256 = sha256(math_path)
+    stable_math_path = root / NATIVE / "stable_math.metal.h"
+    stable_math_sha256 = sha256(stable_math_path)
     translate_add_path = root / NATIVE / "translate_add.metal.h"
     translate_add_sha256 = sha256(translate_add_path)
     output.mkdir(parents=True, exist_ok=False)
@@ -957,6 +959,8 @@ def run(root, output, jobs, ids, keep):
             results = list(pool.map(lambda e: compile_entry(root, work, e, keep), entries + internals))
         if sha256(math_path) != math_sha256:
             raise RuntimeError("Formula math changed during effect analysis")
+        if sha256(stable_math_path) != stable_math_sha256:
+            raise RuntimeError("Stable math changed during effect analysis")
         if sha256(translate_add_path) != translate_add_sha256:
             raise RuntimeError("Translate add helper changed during effect analysis")
     finally:
@@ -989,6 +993,7 @@ def run(root, output, jobs, ids, keep):
         "toolchain": toolchain(),
         "wrapper_sha256": sha256(root / NATIVE / "formula_wrapper.metal.h"),
         "math_sha256": math_sha256,
+        "stable_math_sha256": stable_math_sha256,
         "translate_add_sha256": translate_add_sha256,
         "result_contract_sha256": sha256(root / NATIVE / "generated/formula_result_contracts.metal.h"),
         "metadata_sha256": sha256(root / NATIVE / "generated/formula_metadata.h"),

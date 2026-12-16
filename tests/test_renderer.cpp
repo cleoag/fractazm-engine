@@ -1945,6 +1945,17 @@ static void test_external_formula_regressions() {
     check_external_formula_regressions(general_reference::formulaRegressions);
     check_external_formula_regressions(ifstess_reference::formulaRegressions);
     check_external_formula_regressions(cantor_reference::formulaRegressions);
+    if (!g_formulaFilter || std::strcmp(g_formulaFilter, "CantorIFS") == 0) {
+        // The original second X turn leaves Y fixed (x87 007C..00B3).
+        // Existing captures only set the first six option values.
+        ExternalFormulaRunState point{};
+        point.x = 1; point.y = 2; point.z = 3; point.w = 1;
+        const auto turn = runExternalFormulaByName("CantorIFS",
+            {2, 1, 1, 1, 0, 0, 0, 90, 0, 0}, point);
+        CHECK_NEAR(turn.x, -7, 1e-12, "CantorIFS second turn X");
+        CHECK_NEAR(turn.y, 3, 1e-12, "CantorIFS second turn Y");
+        CHECK_NEAR(turn.z, 1, 1e-12, "CantorIFS second turn Z");
+    }
     check_external_formula_regressions(amazing_surf2_reference::formulaRegressions);
     check_external_formula_regressions(surf2_smooth_selector_reference::formulaRegressions);
     check_external_formula_regressions(newfold_restore_reference::formulaRegressions);

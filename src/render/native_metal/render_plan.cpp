@@ -182,6 +182,14 @@ PreparedRenderResources PlanNativeRenderResources(const PreparedRenderPlan& plan
             prepared.formulas.program_count()>1?&prepared.formulas.second:nullptr);
     else if(plan.ambient)screenExecution=ProductionScreenAOExecutionPolicy(plan.screen_ao);
     const bool speculativeShadows=shadows&&execution.speculative_shadows();
+    // Independent pixels and ordered lanes are mutually exclusive. Reuse
+    // slots 18..20 for two disjoint work lists, checkpoints and the output count.
+    uint64_t queueBytes=16,independentBytes=16;
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    const auto slots=std::min<uint64_t>(mb3d_native::kMarchPixels,count);
+    queueBytes=2*slots*sizeof(uint32_t);
+    independentBytes=slots*sizeof(mb3d_native::NativeMarchCheckpoint);
+#endif
     const std::array<uint64_t,49> sizes={count*sizeof(ExactPixel),count*sizeof(mb3d_native::NativeGeometryRecord),
         count*sizeof(ExactSurface),count*sizeof(ExactSurface),count*sizeof(ExactColorPixel),
         prepared.base.columns.size()*sizeof(ExactTrig),prepared.base.rows.size()*sizeof(ExactTrig),
@@ -192,8 +200,8 @@ PreparedRenderResources PlanNativeRenderResources(const PreparedRenderPlan& plan
         16,16,16,16,sizeof(ExactColorScene),
         color.columns.size()*sizeof(ExactTrig),color.rows.size()*sizeof(ExactTrig),
         shadows?count*(softShadow?sizeof(mb3d_native::NativeSoftShadowRecord):(multiShadow?sizeof(mb3d_native::NativeMultiShadowRecord):sizeof(mb3d_native::NativeShadowRecord))):16,
-        primaryPersistent?logicalWorkers*sizeof(mb3d_native::NativeLogicalLane):16,
-        primaryPersistent?logicalWorkers*sizeof(mb3d_native::NativeFormulaState):16,
+        primaryPersistent?logicalWorkers*sizeof(mb3d_native::NativeLogicalLane):queueBytes,
+        primaryPersistent?logicalWorkers*sizeof(mb3d_native::NativeFormulaState):independentBytes,
         primaryPersistent?logicalWorkers*sizeof(mb3d_native::NativeLogicalLaneRecord):16,
         shadows&&shadowPersistent?shadowTasks*sizeof(mb3d_native::NativeLogicalLane):16,
         shadows&&shadowPersistent?shadowTasks*sizeof(mb3d_native::NativeFormulaState):16,
@@ -217,12 +225,12 @@ sizeof(mb3d_camera::Params),
         speculativeShadows?count*(multiShadow?sizeof(mb3d_native::NativeMultiShadowSpeculation):sizeof(mb3d_native::NativeShadowSpeculation)):16,
         speculativeShadows?count*(multiShadow?sizeof(mb3d_native::NativeMultiShadowRowState):sizeof(mb3d_native::NativeShadowRowState)):16,
         speculativeShadows?uint64_t(scene.height)*2*sizeof(uint32_t):16,
-        // Primary jitter: a seed per pixel, then each task's running seed.
-        plan.primary_random?(uint64_t(count)+logicalWorkers)*sizeof(uint32_t):16};
+        // Only task streams need seed storage or scan scratch.
+        plan.primary_random&&!plan.request.pixel_jitter?(uint64_t(count)+logicalWorkers)*sizeof(uint32_t):16};
     uint64_t bytes=0;const uint64_t budget=NativeDeviceBudget(limits.recommended_working_set_bytes);
     for(auto size:sizes){if(size>limits.max_buffer_bytes||size>budget-bytes)
         throw std::invalid_argument("Native general buffers exceed device budget");bytes+=size;}
-    if(plan.primary_random&&!primaryPersistent){
+    if(plan.primary_random&&!plan.request.pixel_jitter&&!primaryPersistent){
         const auto scan=PlanSeedScan(scene.width,scene.height,logicalWorkers,
             mb3d_seed_scan::Interleaved,(scene.height+logicalWorkers-1)/logicalWorkers,
             mb3d_seed_scan::PrimaryFlags);

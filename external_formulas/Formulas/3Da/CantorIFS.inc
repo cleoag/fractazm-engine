@@ -10,18 +10,9 @@ constexpr unsigned int FORMULA_CANTORIFS = 10171;
 extern "C" void CantorIFSOriginal_x87(double* state, const double* params);
 #endif
 
-// ASM trace summary:
-//   0x0D-0x17: Load z (fabs), y (fabs), x (fabs) -> ST0=|x|, ST1=|y|, ST2=|z|
-//   0x19-0x52: Apply Rotation1 3x3 matrix (singles at [esi-0x44]..[esi-0x40])
-//   0x52-0x7A: Sierpinski-style fold (same as Sierpinski3):
-//     fchs + compare/swap pattern for tetrahedron symmetry
-//   0x7C-0xB3: Apply Rotation2 3x3 matrix (singles at [esi-0x70]..[esi-0x64])
-//   0xB5-0xC8: Scale + DE: de *= Scale; all *= Scale; k = Scale - 1
-//   0xCA-0xDB: Offset: subtract k * CScale from each axis
-//     ST4 -= k * CScaleY [esi-0x20]
-//     ST2 -= k * CScaleX [esi-0x18]
-//     ST3 -= k * CScaleZ [esi-0x28]
-//   0xDD-0xE1: Store [ebx]=x, [edx]=y, [ecx]=z
+// x87 0019..0052 leaves R1 * abs(p) in row order before the fold.
+// The second multiply crosses X and Y on both sides (007C..00B3).
+// Keep the Win64 instruction path and the portable CPU/Metal path aligned.
 
 template<>
 cpu_double3 execute_formula<FORMULA_CANTORIFS>(cpu_double3 p, constant double* params, double &de) {
@@ -47,13 +38,10 @@ cpu_double3 execute_formula<FORMULA_CANTORIFS>(cpu_double3 p, constant double* p
     double y = abs(p.y);
     double z = abs(p.z);
 
-    // Step 2: Apply Rotation1 (R1 * [x, y, z])
-    // PVar layout: M[0] at -0x2C, M[1] at -0x38, M[2] at -0x44
-    // After R1: ST0=Row1=M[0]·p=a.x, ST1=Row2=M[1]·p=a.y, ST2=Row0=M[2]·p=a.z
     cpu_double3 a_vec = R1 * cpu_double3(x, y, z);
-    double A = a_vec.x;   // ST0 = Row1 = M[0]·p
-    double B = a_vec.y;   // ST1 = Row2 = M[1]·p
-    double C = a_vec.z;   // ST2 = Row0 = M[2]·p
+    double A = a_vec.x;
+    double B = a_vec.y;
+    double C = a_vec.z;
 
     // Step 3: Sierpinski tetrahedron fold (identical to Sierpinski3)
     // 0x52: fchs -> -A; compare with B; conditional swap
@@ -66,27 +54,14 @@ cpu_double3 execute_formula<FORMULA_CANTORIFS>(cpu_double3 p, constant double* p
     if (s1 >= C) { double t = s1; s1 = C; C = t; }
     s1 = -s1;
 
-    // After fold + fxch: ST0=s0, ST1=s1, ST2=C
-    double f0 = s0;
-    double f1 = s1;
-    double f2 = C;
-
-    // Step 4: Apply Rotation2 (R2 * [f0, f1, f2])
-    // After R2: ST0=R2r1(=b.x), ST1=R2r2(=b.y), ST2=R2r0(=b.z)
-    cpu_double3 b_vec = R2 * cpu_double3(f0, f1, f2);
-
-    // Step 5: Scale + DE tracking
+    // 007C loads ST(1) first. After the dot products the stack
+    // holds row 1, row 0, row 2. Offsets still use their original axes.
+    cpu_double3 b_vec = R2 * cpu_double3(s1, s0, C);
     de = de * Scale;
-
-    // Step 6: Offset + Store
-    // x = R2r1*S - k*CX = b.x*S - k*CX
-    // y = R2r2*S - k*CY = b.y*S - k*CY
-    // z = R2r0*S - k*CZ = b.z*S - k*CZ
     double k = Scale - 1.0;
-    double out_x = b_vec.x * Scale - k * CScaleX;
-    double out_y = b_vec.y * Scale - k * CScaleY;
+    double out_x = b_vec.y * Scale - k * CScaleX;
+    double out_y = b_vec.x * Scale - k * CScaleY;
     double out_z = b_vec.z * Scale - k * CScaleZ;
-
     return cpu_double3(out_x, out_y, out_z);
 #endif
 }

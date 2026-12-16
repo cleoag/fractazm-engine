@@ -57,6 +57,21 @@ void equalSurface(const FinalRGBSurface& expected, const FinalRGBSurface& actual
     check(expected.pixels == actual.pixels, "render control changed final RGB bytes");
 }
 
+void incompleteGroup(const std::vector<uint8_t>& input) {
+    // At 3x the two trailing pixels are outside every output group.
+    // A row of sentinel values must not bleed into the next input row.
+    std::vector<uint8_t> padded;
+    for (int y = 0; y < height; ++y) {
+        const auto row = input.begin() + y * width * 3;
+        padded.insert(padded.end(), row, row + width * 3);
+        padded.insert(padded.end(), 6, 255);
+    }
+    FinalRGBSurface actual;
+    check(BuildFinalRGBSurface(padded.data(), width + 2, height, 3, 0, 0, actual),
+          "3x image with incomplete group failed");
+    equalSurface(process(input, 3, 0, 0, nullptr), actual);
+}
+
 void finiteControls(const std::vector<uint8_t>& input) {
     // Work-v1 counts each AA horizontal/vertical output, each box output and
     // input tap, and each copied/cropped pixel. This checks the production
@@ -128,6 +143,7 @@ void stopsAndRecovery(const std::vector<uint8_t>& input) {
 int main() {
     try {
         const auto input = sourceImage();
+        incompleteGroup(input);
         finiteControls(input);
         stopsAndRecovery(input);
         std::printf("render_control_image_process: %d checks passed\n", checks);

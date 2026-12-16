@@ -1,4 +1,5 @@
 #pragma once
+#include "stable_math.metal.h"
 #include <metal_stdlib>
 namespace mb3d_native_gradient {
 using namespace metal;
@@ -54,10 +55,23 @@ inline bool difference_minimum_clamp_proven(float difference,float center,float 
     return isfinite(difference)&&abs(difference)>=0x1p124f&&
         minimum_clamp_from_component_bound(center,scale,numerator,floor,stop);
 }
+// The orbit mixes all axes. Near a coordinate plane the spacing of one
+// component alone can be much smaller than the rounding error in the
+// mixed result. Fade the shared floor to zero as the requested step
+// resolves the orbit. Cap only this extra floor at 64 steps (at most
+// 0.256 of the scene step). The per-axis representability guard remains.
+inline float orbit_span(float3 point, float requested) {
+    // A single large translation must not set the step for both smaller
+    // coordinates. Limit its contribution using the second largest axis.
+    const float3 t=abs(point);
+    const float middle=max(min(t.x,t.y),min(max(t.x,t.y),t.z));
+    const float magnitude=min(max(t.x,max(t.y,t.z)),4.f*middle);
+    return clamp(magnitude*0x1p-16f - 4.f*requested, 0.f, 64.f*requested);
+}
 // Native FP32 finite differences must use a representable displacement. The
 // host DE numerator already contains the requested step, so normalize every
 // rounded displacement back to that step before squaring the radius delta.
-inline Sample sample(float coordinate, float requested) {
+inline Sample sample(float coordinate, float requested, float span) {
     // Metal may flush subnormal operands before arithmetic. Reject them by
     // their stored bits; otherwise a valid flag could describe a displacement
     // from zero instead of from the caller's actual coordinate.
@@ -72,7 +86,7 @@ inline Sample sample(float coordinate, float requested) {
     // subtraction dominated by FP32 rounding. Use a small relative floor,
     // measured in this coordinate's upward intervals, without world units.
     const float spacing=nextafter(coordinate,as_type<float>(0x7f800000u))-coordinate;
-    float shifted = coordinate + max(requested,spacing*8.f);
+    float shifted = coordinate + max(max(requested,spacing*8.f),span);
     if (shifted == coordinate)
         shifted = nextafter(coordinate, as_type<float>(0x7f800000u));
     const float actual = shifted - coordinate;
@@ -99,16 +113,16 @@ inline float length(float3 delta) {
 // |delta| although the quotient is representable; only those branches are
 // rescaled. NaN for a non-positive denominator or an unrepresentable result.
 inline float distance(float radius, float de_scale, float3 delta, float floor) {
-    const float numerator=radius*log(radius)*de_scale;
+    const float numerator=radius*mb3d_fp32::ln(radius)*de_scale;
     const float denominator=length(delta)+floor;
     if (isfinite(denominator)) {
         if (denominator<=0.f) return as_type<float>(0x7fc00000u);
-        return isfinite(numerator)?numerator/denominator:radius*(log(radius)*de_scale/denominator);
+        return isfinite(numerator)?numerator/denominator:radius*(mb3d_fp32::ln(radius)*de_scale/denominator);
     }
     const float magnitude=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
     if (!isfinite(magnitude) || magnitude<=0.f) return as_type<float>(0x7fc00000u);
     const float3 unit=delta/magnitude;
-    return radius/magnitude*(log(radius)*de_scale)/
+    return radius/magnitude*(mb3d_fp32::ln(radius)*de_scale)/
         (sqrt((unit.z*unit.z+unit.y*unit.y)+unit.x*unit.x)+floor/magnitude);
 }
 } // namespace mb3d_native_gradient

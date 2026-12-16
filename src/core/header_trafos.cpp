@@ -2221,7 +2221,9 @@ void MakeLightValsFromHeaderLight(TMandHeader10* Header, TPLightVals Lvals,
                 tmp[0] = Lvals->PLValigned->LN[i][0];
                 tmp[1] = Lvals->PLValigned->LN[i][1];
                 tmp[2] = Lvals->PLValigned->LN[i][2];
-                RotateVectorReverse(tmp, M);
+                // Pascal RotateSVectorReverse (Single LN) reads rows of M.
+                // Its Double counterpart used by CalcHSVecsFromLights reads columns.
+                RotateVector(tmp, M);
                 double len = std::sqrt(tmp[0]*tmp[0] + tmp[1]*tmp[1] + tmp[2]*tmp[2]);
                 if (len > 1e-20) {
                     Lvals->PLValigned->LN[i][0] = static_cast<float>(tmp[0] / len);

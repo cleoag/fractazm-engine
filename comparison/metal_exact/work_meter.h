@@ -8,8 +8,44 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace mb3d {
+// Opt-in diagnostics on the calling thread. No ABI fields or per-pixel data.
+inline bool traceMetal() {
+    static const bool enabled=[] {
+        const auto value=std::getenv("MB3D_METAL_DIAGNOSTICS");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled;
+}
+
+struct CommandTrace {
+    double session_ms=0, peak_ms=0, peak_wait_ms=0, pipeline_ms=0;
+    std::uint64_t peak_threads=0, commands=0;
+    char kernel[128]="none";
+    void record(const char* label, std::uint64_t count, double gpu, double wait, long error) {
+        ++commands;
+        if (gpu>peak_ms) {
+            peak_ms=gpu; peak_threads=count;
+            std::snprintf(kernel,sizeof kernel,"%s",label);
+        }
+        if (wait>peak_wait_ms) peak_wait_ms=wait;
+        if (error || wait>=100)
+            std::fprintf(stderr,"MB3D command kernel=%s threads=%llu wait_ms=%.2f gpu_ms=%.2f error=%ld\n",
+                         label,(unsigned long long)count,wait,gpu,error);
+    }
+};
+inline thread_local CommandTrace* command_trace=nullptr;
+struct CommandTraceScope {
+    CommandTrace* previous=command_trace;
+    explicit CommandTraceScope(CommandTrace* current) { command_trace=current; }
+    ~CommandTraceScope() { command_trace=previous; }
+};
+
 // Set by the caller around a render on the rendering thread; null otherwise.
 inline thread_local std::atomic<std::uint64_t>* render_work_meter = nullptr;
 

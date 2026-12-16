@@ -8,6 +8,18 @@ separate, optional claim and never a release blocker.
 
 ## 1. Application library (v1)
 
+The [release check](../comparison/results/engine11-rc-20261216/REPORT.md)
+covers the standard Metal schedule. Keep monitoring iOS preemption on
+full-size views and exports. The independent dispatch limits leave an
+individual ray uninterrupted. The 1.1 iOS candidate explicitly selects
+sliced primary rays after the dense iPad hang on Purple Fountain. Keep
+the default build dense while validating other platforms.
+
+The [Apple SDK](LIBRARY.md#building) is versioned independently of the app.
+Its first release covers macOS, iOS and iOS simulator. Add visionOS slices to
+a future SDK after validating them with a client. Keep the public source tag
+and the private engine commit paired with each shipping app build.
+
 [LIBRARY.md](LIBRARY.md) records the API, its checks and limits. Open, in order
 of value for the planned macOS, iOS and visionOS applications:
 
@@ -17,7 +29,29 @@ of value for the planned macOS, iOS and visionOS applications:
    visionOS rendering; today each eye is a parallel-axis readback render.
 3. Splitting long GPU commands so that a cancel request (now honoured before
    every command) is answered within a bound, and pipeline warm-up when a
-   formula changes.
+   formula changes. Use [pass diagnostics](LIBRARY.md#metal-diagnostics)
+   to separate compilation, contention and the longest command.
+   [Sliced primary rays](GPU.md#experimental-sliced-primary-rays) are opt-in.
+   [Physical iPad measurements](../comparison/results/engine11-mobile-20261215/REPORT.md#physical-ipad-pro-m1-follow-up)
+   show shorter cancellation waits but higher total GPU time. The
+   [active ray queue and smaller shadow batches](../comparison/results/progressive-motion-20261215/REPORT.md)
+   helped Purple Fountain but cost time on Gold Filigree. Measure the
+   crossover against dense dispatches and verify short slices during
+   real system preemption. On iPad Pro M1, [interrupted FINAL commands](../comparison/results/engine11-four-20261215/REPORT.md)
+   affected primary rays, hard shadows and AO. The [iOS scheduler](../comparison/results/engine11-duo-20261215/REPORT.md)
+   limits independent work and adapts primary batches between drained
+   queues. Larger batches reduce total GPU time on Tumbleweeds and
+   Melted Pyramid but lengthen individual commands. Investigate system
+   preemption during primary work and hard shadows. Tree Planet lost a
+   256-thread retry as well as a 1024-thread dispatch. Compare immediate
+   launch with a settled foreground session. In one warm immediate series
+   both heavy scenes repeatedly failed even with shortened commands.
+   Keep the mode opt-in. Do not treat a test-client delay as a fix.
+   Check long reflection commands on Lilac Grove, Stone Shells and
+   Chrome Hall, and dispatch overhead on Pink Observatory. Small gallery frames cannot establish safety.
+   Check inside retries, sustained interaction
+   and larger frames, then address ordered lanes,
+   secondary rays and individual expensive DE calls before changing defaults.
    The persistent renderer (`mb3d_renderer_*`) keeps the device, queue, library
    and setup checks; reusing GPU buffers and decoded maps between its frames
    is open.
@@ -37,6 +71,52 @@ of value for the planned macOS, iOS and visionOS applications:
    camera has a bounded drag rate. On the M4 Pro, the app accepted all 8,340
    gestures in its 139-scene gallery flight and rendered every reported frame
    on Metal ([measurement](../comparison/results/flight-navigation-20261121/README.md)).
+   The [navigation sampling probe](../comparison/results/navigation-sampling-20261215/REPORT.md)
+   favours reprojecting measured hits and sampling holes first for motion.
+   [Render Cache](GPU.md#render-cache-for-motion) is opt-in. The
+   [continuous gesture comparison](../comparison/results/render-cache-20261215/REPORT.md)
+   covers two scenes on iPhone and iPad. The
+   [independent history grid](../comparison/results/independent-history-20261215/REPORT.md)
+   improves average preview error over the original cache but still
+   leaves sparse detail during iPad zoom. The
+   [per-cell experiment](../comparison/results/adaptive-cells-20261215/REPORT.md)
+   selects one site per 4 × 4 cell. Investigate stale edges and the cost
+   of partial cells under varying load before changing the default.
+   Resolve final screen AO against the full grid after lattice assembly.
+   Account for the original viewer's display scale independently of motion.
+   The [gallery fixes](../comparison/results/engine11-quality-20261215/REPORT.md)
+   correct the directional light matrix and the second CantorIFS rotation.
+   The [pixel stream comparison](../comparison/results/engine11-remaining-20261215/REPORT.md)
+   resolves most of the Lantern Cube, Carousel and Crochet Wreath differences.
+   Keep the Chrome Hall full-frame comparison separate from lighting controls.
+   Final AA preserves the input stride even for incomplete pixel groups.
+   The [numerical gradient and camera changes](GPU.md#fp32-limits)
+   improve the four largest gallery errors. The
+   [comparison with Pascal](../comparison/results/engine11-duo-20261215/REPORT.md)
+   still shows large differences in Starfish Cathedral and Emerald Spires.
+   Starfish Cathedral still has SIgradient differences. Separate early
+   differences in primary depth from late orbit sensitivity. Even the CPU
+   control reacts to rounding the hit alone to an FP32 value plus its
+   FP32 residual. Check the derivative of the inversion and the ray
+   direction independently. For Emerald Spires the residual now crosses
+   both MagVsXYZabs and _recFold. Isolate remaining radius subtraction
+   and angle errors before widening the stencil or changing other hybrids.
+   Check the three additional mask differences on Moss Cube and
+   reduce large angular errors at sharp edges on Moss Cube and Sun Wheel
+   while retaining the improvement on Golden Temple. Check Box Land
+   boundaries before broadening the stencil. Keep non-Julia multi-slot
+   orbits on the original displacement. The app's optional screen filter
+   needs thin-detail checks before any change to the default.
+   Keep the Pink Observatory roughness channel separate from the fine-depth
+   byte. Check remaining device differences in Modern Sculpture and the
+   Pascal regression in Cactus in Bloom before extending angle reduction.
+   The [whole-vector normal update](../comparison/results/engine11-normal-20261215/REPORT.md)
+   addresses missing X and Y in iPhone Gold Bar Star repeats. Recheck
+   repeatability after changing primary kernel code generation.
+   Trace the first divergent ray iterations in BenesiPine2 and Gold
+   Filigree. Their mask differences are [open](GPU.md#fp32-limits).
+   Keep approximate beam starts out of final rendering because they lose
+   thin geometry.
    Open: the cost of the CPU distance estimate
    on iPhone and iPad; a start plane tested at more than its centre; raising
    iterations with the zoom; scenes with map formulas and scenes authored with
@@ -107,25 +187,26 @@ of value for the planned macOS, iOS and visionOS applications:
      frame on its second renderer while the first one draws.
    - The same iPad over the 140 gallery scenes (2026-11-12,
      [record](../comparison/results/quick-pipelines-20261112/REPORT.md)):
-     every failed command was the primary stage, one command for a whole
-     320 px preview frame (stopped after 145 to 750 ms in heavy scenes) or for
-     a lattice part (`Caused GPU Hang Error` after 2 and 4 s). After two hangs
+     failures included primary ray marching and the reflection kernel.
+     Commands were interrupted in previews and lattice parts. After two hangs
      in a row the system refused every command of the process (`Ignored (for
      causing prior/excessive GPU errors)`); the application now asks nothing
      more of a scene after its first hang. Lattice parts do end with
      `Impacting Interactivity`, unlike the whole frames noted above. Shorter
      primary commands, by a fixed batch or a time target with retry, did not
      help and were removed: a command of 64 threads still ran for 24 to
-     253 ms, so single rays are that slow there. Open: a primary kernel that
+     253 ms. Individual ray time is unknown. Open: a primary kernel that
      stops after a number of steps and continues in the next command; what
      the system's limit for a command is; whether the application's own
      animations are the other user of the GPU.
      What is published on these limits, a proposed design and twelve
      checks on devices are in `comparison/results/gpu-command-limits-20261112`
      (a survey of sources, nothing measured).
-     The owner scheduled this work for the application's version after
-     the first release (2026-11-12; `docs/ROADMAP.md` of the application,
-     version 1.1): nothing of it is done for the first release.
+     For 1.1, measure per-command work and cancellation latency, then
+     bound primary and reflection work within a ray. Preserve all work
+     limits and the process lockout guard. Coordinate with the app on
+     recovery from persistent preview-only quality after a failed final
+     pass. See the [Gold Filigree probe](../comparison/results/gold-filigree-20261215/REPORT.md).
    - `quick_pipelines` is a choice of the caller. Whether outlining becomes
      the default of the general engine is the owner's decision: 140 scenes at
      480 px and four at authored size are byte-identical, the qualification

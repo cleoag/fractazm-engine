@@ -53,8 +53,13 @@ PreparedNativeCamera PrepareNativeCamera(const TMandHeader10& header,const TMCTp
     const double half=std::clamp(double(paint_fov)*.5,.001,1.5);
     p.paint_planar_z=f32(std::cos(half)*half/std::sin(half),"paint planar focal length");
     p.cut_options=unsigned(m.iCutOptions);
+    // At 2^16 steps from zero, a single FP32 ULP can approach 1% of
+    // a pixel. Split the frame origin before adding screen coordinates.
+    const bool split=p.optic!=2 && m.IsCustomDE && m.DEoption!=20 &&
+        std::max({std::abs(m.Ystart[0]),std::abs(m.Ystart[1]),std::abs(m.Ystart[2])})>=65536.*m.StepWidth;
     for(unsigned i=0;i<3;++i){
         p.origin[i]=f32(m.Ystart[i],"origin");
+        if(split)p.origin_offset[i]=f32(m.Ystart[i]-double(p.origin[i]),"origin offset");
         for(unsigned j=0;j<3;++j)p.matrix[i][j]=f32(m.Vgrads[i][j],"matrix");
     }
     // Dormant cut coordinates are not consumed by CPU rendering. Do not reject

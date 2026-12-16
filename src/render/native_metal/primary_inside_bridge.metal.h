@@ -10,8 +10,10 @@ inline ExactPixel general_primary_inside(constant ExactScene& scene,
     thread NativeGeometryRecord& geometry,thread NativeFormulaState& lane,
     thread mb3d_inside::Record& activity,NativeNormalParams normal_params,
     thread NativeNormalRecord& normal_record,thread NativeNormalResult& normal_result,
-    thread PrimaryRandomState* random=nullptr) {
-    activity={};activity.version=mb3d_inside::Version;
+    thread PrimaryRandomState* random=nullptr,thread NativeMarchCursor* cursor=nullptr,
+    uint slice_steps=kMarchSteps) {
+    const bool continuing=cursor&&cursor->next_step;
+    if(!continuing){activity={};activity.version=mb3d_inside::Version;}
     ExactPixel pixel{};
     if(!mb3d_inside::valid(policy)||as_type<uint>(policy.initial_inside)!=program.inside||
        policy.volume_light!=uint(scene.fog_iteration==kNativeVolumeFog)){
@@ -20,10 +22,13 @@ inline ExactPixel general_primary_inside(constant ExactScene& scene,
     auto state=mb3d_inside::begin(policy);
     // The attempt owns ray state; the evolving formula lane and the total work
     // record intentionally survive the retry, matching renderer.cpp's loop.
-    for(uint attempt=0;attempt<2;++attempt){
-        ++activity.attempts;
+    // Only an immediate inside hit can retry. No marching steps precede it.
+    if(continuing&&activity.retries)mb3d_inside::retry(policy,state,1);
+    for(uint attempt=activity.retries;attempt<2;++attempt){
+        if(!cursor||!cursor->next_step)++activity.attempts;
         pixel=general_primary_camera_attempt(scene,program,camera,x,y,resources,geometry,lane,
-            normal_params,normal_record,normal_result,state.inside,random);
+            normal_params,normal_record,normal_result,state.inside,random,cursor,slice_steps);
+        if(cursor&&cursor->next_step)return pixel;
         if(pixel.fault||geometry.fault)break;
         if(!mb3d_inside::retry(policy,state,pixel.start_inside))break;
         ++activity.retries;

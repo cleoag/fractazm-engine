@@ -92,6 +92,13 @@ public final class Scene: @unchecked Sendable {
         set { if var camera = newValue { mb3d_scene_set_camera(handle, &camera) } }
     }
 
+    package func projection(width: Int, height: Int) -> MB3DFrameProjection? {
+        var result = MB3DFrameProjection()
+        guard (1...4096).contains(width), (1...4096).contains(height),
+              mb3d_scene_frame_projection(handle, Int32(width), Int32(height), &result) != 0 else { return nil }
+        return result
+    }
+
     /// Drag/orbit gesture: angles in radians. `fly` turns the eye instead of orbiting the focus.
     /// Gesture helpers: angles in radians, moves in fractions of the view span.
     /// They keep the camera's start plane out of the fractal (see `mb3d_scene.h`);
@@ -368,6 +375,9 @@ public struct RenderSettings: Sendable {
     /// On Metal, returns this part of the target grid in one pass, in preview
     /// or final quality. `previewFirstEdge` is ignored. Nil: a dense render.
     public var lattice: Lattice?
+    /// Session-only Metal preview. One dx+4*dy per 4x4 cell. Use lattice (4,0,0).
+    /// The returned frame is packed in cell order, unsuitable for dense reprojection.
+    public var previewCells: [UInt8]?
     /// Told the stage each pass begins (`pass` of `passCount`, 0-based); called on
     /// the rendering thread. With `onProgress` the quarter-size pass goes through
     /// the stages of the full pass first.
@@ -386,6 +396,7 @@ public enum Renderer {
     /// memory the frame needs are checked without rendering. It prepares the
     /// scene as a render does; call it off the main thread.
     public static func refusal(of scene: Scene, settings: RenderSettings) -> String? {
+        guard settings.previewCells == nil else { return "Cell selection is preview only" }
         guard let library = settings.metalLibrary else { return "No shader library" }
         var request = MB3DRenderRequest()
         request.width = Int32(settings.width)
@@ -484,6 +495,13 @@ private func stream(scene: Scene, settings: RenderSettings, session: RenderSessi
             }
             let render = { (library: UnsafePointer<CChar>?) -> MB3DRenderStatus in
                 request.metal_library = library
+                if let cells = settings.previewCells {
+                    guard let session else { return MB3D_RENDER_UNSUPPORTED }
+                    return cells.withUnsafeBufferPointer {
+                        mb3d_renderer_render_cells(session.handle, snapshot.handle, &request, $0.baseAddress, $0.count,
+                                                   token.raw, deliver, box.toOpaque(), &message, message.count)
+                    }
+                }
                 if let session {
                     return mb3d_renderer_render(session.handle, snapshot.handle, &request, token.raw, deliver,
                                                 box.toOpaque(), &message, message.count)

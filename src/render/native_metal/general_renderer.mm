@@ -1,4 +1,5 @@
 #include <mutex>
+#include <TargetConditionals.h>
 #include "native_inside_host.h"
 #include "inside_readback.h"
 #include "reflection_work_readback.h"
@@ -59,7 +60,14 @@ struct Timings {
 };
 struct CameraBuffers {
     id<MTLBuffer> params=nil,columns=nil,rows=nil,paintColumns=nil,paintRows=nil,rays=nil;
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    // Inline argument (at most 2305 bytes). Byte zero enables indexed axes.
+    std::vector<uint8_t> cells{0};
+#endif
     void bind(id<MTLComputeCommandEncoder> e,bool paint=false) const {
+#ifdef MB3D_METAL_SLICED_PRIMARY
+        [e setBytes:cells.data() length:cells.size() atIndex:16];
+#endif
         [e setBuffer:params offset:0 atIndex:23];
         [e setBuffer:paint?paintColumns:columns offset:0 atIndex:24];
         [e setBuffer:paint?paintRows:rows offset:0 atIndex:25];
@@ -109,7 +117,7 @@ struct CarriedStateObserved:std::runtime_error{
 };
 void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions& opts,
              const std::string& path,NativeMetalAttempt& out,ControlInvocation& invocation,bool ordered,
-             gpu::SharedMetal* shared) {
+             gpu::SharedMetal* shared,bool shortCommands) {
     auto reject=[&](NativeMetalStatus status,const std::string& message){
         out.status=status;out.reason=message;out.result.error=message;out.result.status=RenderStatus::Failed;
     };
@@ -136,12 +144,24 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         RenderPlanRequest request;
         request.width=unsigned(width);request.height=unsigned(height);request.logical_workers=opts.thread_count;
         request.resource_root=opts.resource_root.empty()?std::filesystem::current_path().string():opts.resource_root;
+        request.pixel_jitter=opts.pixel_jitter;
         request.deterministic=opts.deterministic_mode;request.no_dof=opts.no_dof;
         request.no_reflections=opts.no_reflections;request.no_shadows=opts.no_shadows;request.no_ao=opts.no_ao;
         request.ordered_carried_state=ordered;
         request.lattice={opts.lattice_stride,opts.lattice_x,opts.lattice_y};
         plan=PrepareNativeRenderPlan(header,addon,request);
         if(!plan.ready())return reject(NativeMetalStatus::Unsupported,plan.firstFailure());
+        if(opts.preview_cells) {
+            if(width>192||height>192||opts.lattice_stride!=4||opts.lattice_x||opts.lattice_y||
+               opts.preview_cell_count!=size_t((width+3)/4)*((height+3)/4))
+                return reject(NativeMetalStatus::Unsupported,"Invalid cell preview grid");
+            // Keep compact allocation and record bounds, but budget and upload
+            // both complete axis tables for the independently selected sites.
+            const auto& host=*plan.scene.base.host;
+            auto full=PrepareNativeCamera(host.file.header,host.mct);
+            full.device=plan.scene.camera.device;
+            plan.scene.camera=std::move(full);
+        }
     }catch(const std::exception& e){return reject(NativeMetalStatus::Unsupported,e.what());}
     // The plan owns all prepared context and resources for the complete render.
     const auto& prepared=plan.scene;
@@ -193,6 +213,9 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
     const auto shadowRows=execution.shadow_rows(),shadowTasks=execution.shadow_tasks();
     const bool multiShadow=execution.multi_shadow(),parallelReflections=execution.parallel_reflections();
     const bool primaryPersistent=execution.primary_persistent(),primaryRandom=plan.primary_random;
+    const bool pixelJitter=primaryRandom&&opts.pixel_jitter;
+    if(opts.preview_cells&&(primaryPersistent||shadows||ambient||reflections||dof.version||znormals.version))
+        return reject(NativeMetalStatus::Unsupported,"Cell preview needs independent primary rays without effects");
     const auto& volume=prepared.volume;
     const bool volumeLight=scene.fog_iteration==mb3d_native::kNativeVolumeFog;
     const uint64_t volumeCells=volumeLight?uint64_t(volume.cube_size)*volume.cube_size*volume.side_count:0;
@@ -279,9 +302,9 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
     const uint32_t expected[]={mb3d_native::kGeneralGeometryVersion,sizeof(ExactScene),sizeof(mb3d_native::NativeFormulaProgram),
         sizeof(ExactPixel),sizeof(ExactSurface),sizeof(NativeGeometryRecord),32};
     gpu::verifyMarker(m,@"native_general_abi",expected,sizeof(expected),"Native general shader ABI mismatch");
-    const uint32_t expectedGradient[]={4,32};
+    const uint32_t expectedGradient[]={9,32};
     gpu::verifyMarker(m,@"native_general_gradient_abi",expectedGradient,sizeof(expectedGradient),"Native numerical gradient policy mismatch");
-    out.execution.numerical_gradient_policy=4;
+    out.execution.numerical_gradient_policy=9;
     const uint32_t expectedSmoothing[]={mb3d_native::kNativeSmoothingVersion,opts.native_metal_smoothing_policy,
         sizeof(mb3d_native::NativeSmoothingCounters),mb3d_native::kGeneralGeometryVersion};
     gpu::verifyMarker(m,@"native_general_smoothing_abi",expectedSmoothing,sizeof(expectedSmoothing),"Native smoothing policy/ABI mismatch");
@@ -295,7 +318,11 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
     gpu::verifyMarker(m,@"native_general_normal_abi",expectedNormal,sizeof(expectedNormal),"Native general normal shader ABI mismatch");
     const uint32_t expectedCamera[]={mb3d_camera::Version,sizeof(mb3d_camera::Params),sizeof(mb3d_camera::Axis),
         sizeof(mb3d_camera::Ray),sizeof(mb3d_camera::Paint),sizeof(mb3d_camera::CutSurface),sizeof(mb3d_camera::DepthPacking)};
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    gpu::verifyMarker(m,@"native_camera_cells_abi",expectedCamera,sizeof(expectedCamera),"Native cell camera ABI mismatch");
+#else
     gpu::verifyMarker(m,@"native_camera_abi",expectedCamera,sizeof(expectedCamera),"Native camera ABI mismatch");
+#endif
     const uint32_t expectedInside[]={mb3d_inside::Version,sizeof(insidePolicy),sizeof(mb3d_inside::Record),
         sizeof(mb3d_camera::Params),sizeof(mb3d_camera::Ray),sizeof(normalParams)};
     gpu::verifyMarker(m,@"native_camera_inside_abi",expectedInside,sizeof(expectedInside),"Native camera/inside primary ABI mismatch");
@@ -309,9 +336,27 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
     // Stateful chains dispatch only persistentPrimary below.
     // Only the primary entries see function constant 22 (the first-step jitter).
     m.nativePrimaryRandom=primaryRandom;
-    id<MTLComputePipelineState> primary=primaryPersistent?nil:m.pipeline(@"native_camera_general_primary");
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    constexpr bool slicedPrimary=true;
+#else
+    constexpr bool slicedPrimary=false;
+#endif
+    const uint32_t slicePixels=shortCommands?mb3d_native::kShortMarchPixels:mb3d_native::kMarchPixels;
+    constexpr bool mobileSlices=slicedPrimary && TARGET_OS_IOS;
+    // Independent dense rays can be partitioned without checkpointing a ray.
+    // Keep the host's ordered lanes and the shader's per-ray work unchanged.
+    const uint32_t rayBatch=TARGET_OS_IOS?
+        std::min(execution.primary().dispatch_batch,slicePixels):execution.primary().dispatch_batch;
+    const bool mobileEffects=TARGET_OS_IOS && (slicedPrimary || shortCommands);
+    // Cap independent effect work only. Ordered paths carry state across pixels.
+    const uint32_t mobileEffectLimit=shortCommands?256u:1024u;
+    // Keep the slice length fixed for the lifetime of a checkpoint. Only
+    // change the next batch once the current GPU queue has fully drained.
+    const uint32_t sliceSteps=(mobileSlices||shortCommands)?mb3d_native::kShortMarchSteps:mb3d_native::kMarchSteps;
+    id<MTLComputePipelineState> primary=primaryPersistent?nil:m.pipeline(
+        slicedPrimary?@"native_camera_general_primary_queue_bounded":@"native_camera_general_primary");
     m.nativePrimaryRandom=0;
-    id<MTLComputePipelineState> primaryProbe=primaryRandom&&!primaryPersistent?m.pipeline(@"native_camera_general_primary_probe"):nil;
+    id<MTLComputePipelineState> primaryProbe=primaryRandom&&!pixelJitter&&!primaryPersistent?m.pipeline(@"native_camera_general_primary_probe"):nil;
     auto surface=m.pipeline(@"native_camera_general_surface");
     if(primaryPersistent){
         const uint32_t expectedLane[]={1,sizeof(mb3d_native::NativeLogicalLane),sizeof(mb3d_native::NativeFormulaState),
@@ -417,6 +462,12 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
     auto normalParamsBuffer=m.buffer(sizes[30],&normalParams),normalRecords=m.buffer(sizes[31]),normalResults=m.buffer(sizes[32]);
     auto reflectionNormalRecords=m.buffer(sizes[33]),reflectionNormalResults=m.buffer(sizes[34]);
     CameraBuffers camera;
+#ifdef MB3D_METAL_SLICED_PRIMARY
+    if(opts.preview_cells) {
+        camera.cells[0]=1;
+        camera.cells.insert(camera.cells.end(),opts.preview_cells,opts.preview_cells+opts.preview_cell_count);
+    }
+#endif
     camera.params=m.buffer(sizes[35],&prepared.camera.device);
     camera.columns=m.buffer(sizes[36],prepared.camera.columns.data());
     camera.rows=m.buffer(sizes[37],prepared.camera.rows.data());
@@ -456,8 +507,8 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         // CalcVolLightMap before the primary march: one independent ray per cell.
         timing.begin(RenderProfileStage::Volume);
         const uint32_t cells=uint32_t(volumeCells);
-        for(uint32_t first=0;first<cells;first+=execution.primary().dispatch_batch){
-            const uint32_t launch[]={first,std::min(execution.primary().dispatch_batch,cells-first),cells,0};
+        for(uint32_t first=0;first<cells;first+=rayBatch){
+            const uint32_t launch[]={first,std::min(rayBatch,cells-first),cells,0};
             gpu::dispatchStage(m,volumePipeline,launch[1],[&](id<MTLComputeCommandEncoder> e){
                 [e setBuffer:volumeMap offset:0 atIndex:0];[e setBuffer:volumeRecords offset:0 atIndex:1];
                 [e setBytes:&scene length:sizeof(scene) atIndex:2];[e setBuffer:program offset:0 atIndex:3];
@@ -515,7 +566,7 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
             lane.row_start=worker;lane.row_stride=logicalWorkers;lane.row_count=(scene.height-1-worker)/logicalWorkers+1;
             lane.allocation_count=count;}
         const mb3d_native::NativePrimaryRandom carriedRandom{mb3d_native::kNativePrimaryRandomVersion,
-            primaryRandom?mb3d_native::PrimaryRandomCarried:mb3d_native::PrimaryRandomOff,logicalWorkers,0};
+            pixelJitter?mb3d_native::PrimaryRandomPixel:primaryRandom?mb3d_native::PrimaryRandomCarried:mb3d_native::PrimaryRandomOff,logicalWorkers,0};
         out.execution.primary_random_mode=carriedRandom.mode;
         while(remaining){
             for(auto& lane:lanes)lane.pixel_count=std::min(execution.primary().continuation_pixels,lane.row_count*scene.width-lane.cursor);
@@ -551,28 +602,59 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         }
     }else{
         auto dispatchPixels=[&](uint32_t mode){
-        const mb3d_native::NativePrimaryRandom random{mb3d_native::kNativePrimaryRandomVersion,mode,logicalWorkers,0};
-        const bool probe=mode==mb3d_native::PrimaryRandomProbe;
-        for(uint32_t first=0;first<count;first+=execution.primary().dispatch_batch){
-        const uint32_t launch[]={first,std::min(execution.primary().dispatch_batch,count-first),count,0};
-        gpu::dispatchStage(m,probe?primaryProbe:primary,launch[1],[&](id<MTLComputeCommandEncoder> e){
-            if(!probe){[e setBuffer:b.pixels offset:0 atIndex:0];[e setBuffer:records offset:0 atIndex:1];}
-            [e setBytes:&scene length:sizeof(scene) atIndex:2];[e setBuffer:program offset:0 atIndex:3];
-            [e setBuffer:b.cols offset:0 atIndex:4];[e setBuffer:b.rows offset:0 atIndex:5];
-            [e setBuffer:maps offset:0 atIndex:6];[e setBuffer:mapPixels offset:0 atIndex:7];
-            [e setBytes:launch length:sizeof(launch) atIndex:8];[e setBytes:resourceCounts length:sizeof(resourceCounts) atIndex:9];
-            [e setBytes:&random length:sizeof(random) atIndex:13];[e setBuffer:primaryRandomWords offset:0 atIndex:14];
-            [e setBuffer:normalParamsBuffer offset:0 atIndex:20];[e setBuffer:normalRecords offset:0 atIndex:21];
-                [e setBuffer:normalResults offset:0 atIndex:22];
-                camera.bind(e);
-                [e setBuffer:insidePolicyBuffer offset:0 atIndex:27];[e setBuffer:insideRecords offset:0 atIndex:28];
-                [e setBuffer:volumeBuffer offset:0 atIndex:29];[e setBuffer:volumeMap offset:0 atIndex:30];
-        },1,execution.primary().group_width);
-        if(probe){++out.execution.primary_random_probe_dispatches;continue;}
-        ++out.execution.primary_dispatches;
-        for(uint32_t i=first;i<first+launch[1];++i)observePrimary(i);
-        }};
-        if(primaryRandom){
+            const mb3d_native::NativePrimaryRandom random{mb3d_native::kNativePrimaryRandomVersion,mode,logicalWorkers,0};
+            const bool probe=mode==mb3d_native::PrimaryRandomProbe;
+            const bool sliced=slicedPrimary&&!probe;
+            const uint32_t limit=sliced?std::min(rayBatch,slicePixels):rayBatch;
+            auto* pending=static_cast<uint32_t*>(primaryLaneRecords.contents);
+            const bool adaptive=mobileSlices&&sliced;
+            uint32_t pixels=adaptive?std::min(limit,shortCommands?1024u:8192u):limit;
+            for(uint32_t first=0;first<count;) {
+                uint32_t launch[]={first,std::min(pixels,count-first),count,0};
+                double peakMs=0;
+                uint32_t active=launch[1];
+                for(;;) {
+                    if(sliced)*pending=0;
+                    const double ms=gpu::dispatchStage(m,probe?primaryProbe:primary,active,[&](id<MTLComputeCommandEncoder> e){
+                        if(!probe){[e setBuffer:b.pixels offset:0 atIndex:0];[e setBuffer:records offset:0 atIndex:1];}
+                        [e setBytes:&scene length:sizeof(scene) atIndex:2];[e setBuffer:program offset:0 atIndex:3];
+                        [e setBuffer:b.cols offset:0 atIndex:4];[e setBuffer:b.rows offset:0 atIndex:5];
+                        [e setBuffer:maps offset:0 atIndex:6];[e setBuffer:mapPixels offset:0 atIndex:7];
+                        [e setBytes:launch length:sizeof(launch) atIndex:8];[e setBytes:resourceCounts length:sizeof(resourceCounts) atIndex:9];
+                        if(sliced) {
+                            [e setBytes:&sliceSteps length:sizeof(sliceSteps) atIndex:15];
+                            [e setBuffer:primaryLanes offset:0 atIndex:10];
+                            [e setBuffer:primaryStates offset:0 atIndex:11];
+                            [e setBuffer:primaryLaneRecords offset:0 atIndex:12];
+                        }
+                        [e setBytes:&random length:sizeof(random) atIndex:13];[e setBuffer:primaryRandomWords offset:0 atIndex:14];
+                        [e setBuffer:normalParamsBuffer offset:0 atIndex:20];[e setBuffer:normalRecords offset:0 atIndex:21];
+                        [e setBuffer:normalResults offset:0 atIndex:22];
+                        camera.bind(e);
+                        [e setBuffer:insidePolicyBuffer offset:0 atIndex:27];[e setBuffer:insideRecords offset:0 atIndex:28];
+                        [e setBuffer:volumeBuffer offset:0 atIndex:29];[e setBuffer:volumeMap offset:0 atIndex:30];
+                    },1,execution.primary().group_width);
+                    peakMs=std::max(peakMs,ms);
+                    if(probe){++out.execution.primary_random_probe_dispatches;break;}
+                    ++out.execution.primary_dispatches;
+                    // dispatchStage fences shared memory and checks cancellation
+                    // before every submission. Only the GPU visits paused rays.
+                    if(!sliced||!*pending)break;
+                    launch[3]+=sliceSteps;
+                    gpu::require(*pending<=active&&launch[3]<scene.max_steps,"Invalid Native primary continuation");
+                    active=*pending;
+                }
+                if(!probe)for(uint32_t i=first;i<first+launch[1];++i)observePrimary(i);
+                first+=launch[1];
+                // Hysteresis keeps cheap backgrounds efficient. A slow
+                // command shrinks the batch even during the retry window.
+                if(adaptive){
+                    if(peakMs>(shortCommands?36.:68.))pixels=std::min(limit,std::max(shortCommands?512u:4096u,pixels/2));
+                    else if(peakMs<22.&&!shortCommands)pixels=std::min({limit,8192u,pixels*2});
+                }
+            }
+        };
+        if(primaryRandom&&!pixelJitter){
             // CPU RayMarch carries one seed through each task's pixels. The
             // probe finds which pixels march; a bounded GPU prefix scan derives
             // entering seeds in task order and then each task's exit.
@@ -585,7 +667,9 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
             out.execution.primary_seed_scan_commands=seeded.commands;
             out.execution.primary_random_mode=mb3d_native::PrimaryRandomSeeded;
         }
-        dispatchPixels(primaryRandom?mb3d_native::PrimaryRandomSeeded:mb3d_native::PrimaryRandomOff);
+        if(pixelJitter)out.execution.primary_random_mode=mb3d_native::PrimaryRandomPixel;
+        dispatchPixels(pixelJitter?mb3d_native::PrimaryRandomPixel:
+                       primaryRandom?mb3d_native::PrimaryRandomSeeded:mb3d_native::PrimaryRandomOff);
     }
     for(uint32_t first=0;first<count;first+=batch){
         const uint32_t launch[]={first,std::min(batch,count-first),count,0};
@@ -704,7 +788,8 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         // and lane + six-light shortcut caches are thread-local. It has no
         // group memory, barriers or SIMD collectives. Regroup physical threads
         // only; preserve all pixel/light order and cache arithmetic in the row.
-        const uint32_t rowBatch=execution.shadow().dispatch_batch;
+        const uint32_t rowBatch=mobileEffects&&parallelSoftShadows?
+            std::min(execution.shadow().dispatch_batch,mobileEffectLimit):execution.shadow().dispatch_batch;
         const uint32_t rowGroup=execution.shadow().group_width;
         const uint32_t tasks=execution.shadow().tasks;
         auto orderedRows=[&]{
@@ -732,8 +817,12 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
             // skip again from that state. A fault in either pass, which the
             // ordered row could have avoided by skipping, traces the rows in order.
             auto pixelPass=[&](uint32_t mode){
-                for(uint32_t first=0;first<count;first+=execution.primary().dispatch_batch){
-                    const uint32_t launch[]={first,std::min(execution.primary().dispatch_batch,count-first),count,mode};
+                // Keep both independent passes cancellable. The row scan
+                // still sees the entire first pass before any recomputation.
+                const uint32_t pixels=mobileEffects?std::min(rayBatch,mobileEffectLimit):
+                    slicedPrimary?std::min(rayBatch,slicePixels):rayBatch;
+                for(uint32_t first=0;first<count;first+=pixels){
+                    const uint32_t launch[]={first,std::min(pixels,count-first),count,mode};
                     gpu::dispatchStage(m,shadowPixelsPipeline,launch[1],[&](id<MTLComputeCommandEncoder> e){
                         [e setBuffer:b.pixels offset:0 atIndex:0];[e setBuffer:b.surface offset:0 atIndex:1];
                         [e setBuffer:b.shaded offset:0 atIndex:2];[e setBuffer:shadowRecords offset:0 atIndex:3];
@@ -782,8 +871,10 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         // original header policy and its separate secondary-ray counters.
         const auto ao=aoAlgorithm==mb3d_native_ao::DistanceEstimate?
             RunNativeDistanceAO(m,distanceAO,scene,prepared.formulas.device,prepared.formulas.program_count()>1?&prepared.formulas.second:nullptr,camera.rays,b.shaded,
-                maps,mapPixels,resourceCounts[0],resourceCounts[1],aoAllocationBudget,*resources.distance_execution,[&]{invocation.poll();}):
-            RunNativeScreenAO(m,screenAO,b.shaded,aoAllocationBudget,*resources.screen_execution,[&]{invocation.poll();});
+                maps,mapPixels,resourceCounts[0],resourceCounts[1],aoAllocationBudget,*resources.distance_execution,[&]{invocation.poll();},
+                mobileEffects?mobileEffectLimit:mb3d_native_ao::kDEPixelBatch):
+            RunNativeScreenAO(m,screenAO,b.shaded,aoAllocationBudget,*resources.screen_execution,
+                [&]{invocation.poll();},mobileEffects?(shortCommands?1u:2u):8u);
         gpu::require(ao.surface&&ao.totals.records==count,"Native AO incomplete returned surface/records");
         // Runtime validation has checked all records and every untouched
         // surface field before the replacement is visible to later stages.
@@ -824,7 +915,8 @@ void attempt(TMandHeader10& header,THeaderCustomAddon& addon,const RenderOptions
         const std::size_t shadeBytes=mb3d_native::native_reflection_shade_bytes(shadeCapacity);
         constexpr std::size_t kShadeBudget=std::size_t(256)<<20;
         const uint32_t shadeFit=uint32_t(std::max<std::size_t>(1,kShadeBudget/shadeBytes));
-        const uint32_t reflectionBatch=std::min(execution.reflection().dispatch_batch,shadeFit);
+        const uint32_t reflectionBatch=std::min({execution.reflection().dispatch_batch,shadeFit,
+            mobileEffects?(shortCommands?128u:256u):shadeFit});
         const uint32_t shadeStride=parallelReflections?1u:std::min(execution.reflection().continuation_pixels,
             uint32_t(std::max<std::size_t>(1,shadeFit/std::max<uint32_t>(1,shadowTasks))));
         const uint32_t shadeSlots=parallelReflections?reflectionBatch:shadowTasks*shadeStride;
@@ -1114,6 +1206,7 @@ struct RenderSession {
     gpu::SharedMetal metal;
     std::string library_path;
     std::mutex mutex;
+    gpu::Clock::time_point shortUntil{};
 };
 RenderSession* CreateRenderSession(const std::string& library_path,std::string& error) {
     @autoreleasepool {
@@ -1134,7 +1227,12 @@ NativeMetalAttempt RenderGeneralNativeMetal(TMandHeader10& header,THeaderCustomA
     const RenderOptions& options,const std::string& requested_library,RenderSession* session) {
     // One render at a time per session; the session's library snapshot wins.
     std::unique_lock<std::mutex> exclusive;
-    if(session)exclusive=std::unique_lock<std::mutex>(session->mutex);
+    if(session) {
+        const auto began=gpu::Clock::now();
+        exclusive=std::unique_lock<std::mutex>(session->mutex);
+        if(command_trace)command_trace->session_ms+=gpu::elapsed(began);
+    }
+    const bool shortCommands=session&&gpu::Clock::now()<session->shortUntil;
     const std::string& library_path=session?session->library_path:requested_library;
     gpu::SharedMetal* shared=session?&session->metal:nullptr;
     @autoreleasepool {
@@ -1142,12 +1240,12 @@ NativeMetalAttempt RenderGeneralNativeMetal(TMandHeader10& header,THeaderCustomA
         bool controlStarted=false;
         ControlInvocation invocation(options.control,&controlStarted);
         try{
-            try{attempt(header,addon,options,library_path,out,invocation,false,shared);}
+            try{attempt(header,addon,options,library_path,out,invocation,false,shared,shortCommands);}
             catch(const CarriedStateObserved& e){
                 // The conditional frame is discarded; the CPU-order frame is
                 // the result, under the same started control and budget.
                 out=NativeMetalAttempt{};out.library=library_path;out.result.profile.precision=PrecisionMode::Native;
-                attempt(header,addon,options,library_path,out,invocation,true,shared);
+                attempt(header,addon,options,library_path,out,invocation,true,shared,shortCommands);
                 out.execution.difs_rerun_carried_reads=e.reads;out.execution.difs_rerun_carried_pixels=e.pixels;
             }
         }
@@ -1159,6 +1257,12 @@ NativeMetalAttempt RenderGeneralNativeMetal(TMandHeader10& header,THeaderCustomA
             out.result.success=false;out.result.status=RenderStatus::Failed;out.result.image.clear();out.result.silight.clear();}
         catch(const std::exception& e){out.status=NativeMetalStatus::Failed;out.reason=e.what();out.result.error=e.what();
             out.result.success=false;out.result.status=RenderStatus::Failed;out.result.image.clear();out.result.silight.clear();}
+#if defined(MB3D_METAL_SLICED_PRIMARY) || TARGET_OS_IOS
+        // Discard the failed pass as usual. Only a later request on this
+        // session gets shorter commands, including retries made by the app.
+        if(session&&!out.result.success&&out.reason.find("Impacting Interactivity")!=std::string::npos)
+            session->shortUntil=gpu::Clock::now()+std::chrono::seconds(30);
+#endif
         if(!out.result.success)invocation.fail();
         if(controlStarted&&options.control){
             out.result.work_units=options.control->work_used();

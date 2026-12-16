@@ -26,7 +26,7 @@ constant constexpr unsigned int FORMULA__SINY = 7010;
  break;
 
 }
- float result = sin ( ( coord - Offset1 ) * Scale1 ) * Scale2 + Offset2;
+ float result = mb3d_fp32 :: circular ( ( coord - Offset1 ) * Scale1 ) . x * Scale2 + Offset2;
  switch ( Index & 3 ) {
  case 0 : return FormulaVec3 ( result , p . y , p . z );
  case 1 : return FormulaVec3 ( p . x , result , p . z );

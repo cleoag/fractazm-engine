@@ -1,4 +1,5 @@
 #pragma once
+#include "stable_math.metal.h"
 #ifndef MB3D_METAL_NATIVE_FLOAT
 #error Generic formula geometry requires the hardware FP32 profile
 #endif
@@ -124,6 +125,8 @@ inline bool general_refine_iteration_count(thread float3& point,float3 ray,threa
     constant ExactScene& scene,constant NativeFormulaProgram& program,thread NativeResources& resources,
     thread NativeFormulaState& lane,thread NativeGeometryRecord& record,thread uint& iteration,uint refinement_steps) {
     if(refinement_steps>kGeneralMaxRefinementSteps){record.fault=1;return false;}
+    // This refinement updates the point incrementally.
+    resources.point_error=float3(0.f);
     const float target=float(program.max_iterations)-.99f;
     const int temporary_max=program.max_iterations+(program.de_option!=20?1:0);
     float step=0.f,multiplier=1.f,last=0.f,last_difference=0.f,smooth=0.f;
@@ -161,7 +164,7 @@ inline bool general_refine_iteration(thread float3& point,float3 ray,thread floa
 namespace mb3d_native {
 // One pixel's share of the primary first-step jitter (general_geometry_abi.h).
 // RayMarch draws the first step's StepCount addend from a fresh per-ray LCG
-// of the task's thread, then scales that step by the next carried task seed.
+// of the task's thread. Distance uses a separate pixel or carried seed.
 struct PrimaryRandomState { uint seed; float step_add; bool consumed; };
 inline PrimaryRandomState primary_random_state(uint seed,uint task) {
     const uint draw=primary_random_advance(primary_random_task_seed(task));
@@ -174,11 +177,27 @@ constant uint native_primary_random_policy [[function_constant(22)]];
 inline bool native_primary_random() {
     return is_function_constant_defined(native_primary_random_policy)&&native_primary_random_policy==1u;
 }
+inline float3 general_ray_point(float3 start,float3 ray,float depth,thread NativeResources& resources) {
+    const float3 low=resources.ray_offset;
+    if(native_formula_id0==10049u && any(low!=float3(0.f))){
+        const float3 offset=fma(ray,float3(depth),low),hit=start+offset;
+        const float3 delta=hit-start;
+        resources.point_error=(start-(hit-delta))+(offset-delta);
+        return hit;
+    }
+    const float3 direct=fma(ray,float3(depth),start);
+    if(!any(low!=float3(0.f)))return direct;
+    return select(direct,start+fma(ray,float3(depth),low),low!=float3(0.f));
+}
 inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,constant NativeFormulaProgram& program,
     mb3d_camera::Ray camera,uint x,uint y,thread NativeResources& resources,thread NativeGeometryRecord& record,
     thread NativeFormulaState& lane,NativeNormalParams normal_params,
     thread NativeNormalRecord& normal_record,thread NativeNormalResult& normal_result,int inside_word,
-    thread PrimaryRandomState* random=nullptr) {
+    thread PrimaryRandomState* random=nullptr,thread NativeMarchCursor* cursor=nullptr,
+    uint slice_steps=kMarchSteps) {
+    resources.point_error=float3(0.f);
+    const uint begin=cursor?cursor->next_step:0u;
+    if(cursor)cursor->next_step=0;
     normal_record={};normal_result={};record.initial_rout=0.f;record.hit_color={};
     normal_params.inside=uint(inside_word!=0);
     normal_record.version=kGeneralNormalVersion;
@@ -198,11 +217,13 @@ inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,cons
     float depth=mb3d_camera::initial_depth(camera,general_double(scene.max_ray_length));
     float stop=mb3d_camera::initial_stop(camera,base_stop,stop_factor,axial_multiplier);
     float3 point=mb3d_camera::initial_point(camera),active=start;
+    if(native_formula_id0==10049u && !camera.cut_miss && !begin && any(resources.ray_offset!=float3(0.f)))
+        point=general_ray_point(start,ray,depth,resources);
     float count=0.f,slope=1.f,final_de=0.f,axial=0.f;
     if(!isfinite(depth)||!isfinite(stop)||stop<=0.f||!all(isfinite(point))){record.fault=out.fault=4;return out;}
-    lane.inside=as_type<uint>(inside_word); // Raw per-attempt LongBool; normal helper owns orientation.
+    if(!begin)lane.inside=as_type<uint>(inside_word); // Raw per-attempt LongBool; normal helper owns orientation.
     NativeOrbitResult result{};
-    if(!camera.cut_miss)result=general_de(point,stop,program,resources,lane,record);
+    if(!begin&&!camera.cut_miss)result=general_de(point,stop,program,resources,lane,record);
     float de=camera.cut_miss?base_stop+5.f:result.distance;
     uint iteration=camera.cut_miss?0u:uint(result.state.iteration);
     // CPU MaxItsResult follows each DE; only a DE combination changes it.
@@ -218,7 +239,7 @@ inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,cons
         record.fault=out.fault=1;return out;
     }
     const bool volume_map=volume&&resources.volume->side_count;
-    if(iteration>=general_maximum(combined_maximum,program_maximum)||de<stop) {
+    if(!begin&&(iteration>=general_maximum(combined_maximum,program_maximum)||de<stop)) {
         out.rm_result=de<stop?1:2;out.start_inside=1;active=point;
         if(scene.color_on_it){
             result=general_color_on_it(point,stop,scene,program,resources,lane,record);
@@ -229,10 +250,28 @@ inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,cons
         record.hit_color=capture_hit_color(lane);
     } else {
         float last_step=de*z_div,last_de=0.f;bool ended=false;
-        for(uint step_index=0;step_index<scene.max_steps;++step_index) {
+        if(begin) {
+            point=float3(cursor->point[0],cursor->point[1],cursor->point[2]);
+            depth=cursor->depth;stop=cursor->stop;count=cursor->count;slope=cursor->slope;
+            de=cursor->de;last_step=cursor->last_step;
+            iteration=cursor->iteration;combined_maximum=cursor->maximum;
+            // Recreate the low component without extending the checkpoint.
+            if(native_formula_id0==10049u)(void)general_ray_point(start,ray,depth,resources);
+        }
+        for(uint step_index=begin;step_index<scene.max_steps;++step_index) {
+            // Leave refinement, normals and the fault at max_steps indivisible.
+            if(cursor&&step_index-begin==slice_steps) {
+                for(uint i=0;i<3;++i)cursor->point[i]=point[i];
+                cursor->depth=depth;cursor->stop=stop;cursor->count=count;cursor->slope=slope;
+                cursor->de=de;cursor->last_step=last_step;cursor->iteration=iteration;
+                cursor->maximum=combined_maximum;cursor->next_step=step_index;
+                return out;
+            }
             ++record.ray_steps;
             if(iteration>=general_maximum(combined_maximum,program_maximum)) {
-                const float step=last_step*-.5f;depth+=step;point+=ray*step;
+                // Reconstruct from the ray origin at each depth. Incrementing
+                // a large coordinate can lose many small steps at high zoom.
+                const float step=last_step*-.5f;depth+=step;point=general_ray_point(start,ray,depth,resources);
                 stop=base_stop*(1.f+depth*stop_factor);
                 result=general_de(point,stop,program,resources,lane,record);
                 if(record.fault)break;de=result.distance;iteration=uint(result.state.iteration);last_step=-step;
@@ -259,7 +298,7 @@ inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,cons
                         volume_substep(point+ray*rest,ray,rest,depth,stop_factor,resources,count,record);}
                     ended=true;break;
                 }
-                last_step=de;point+=ray*de;stop=base_stop*(1.f+max(0.f,depth*axial_multiplier)*stop_factor);
+                last_step=de;point=general_ray_point(start,ray,depth,resources);stop=base_stop*(1.f+max(0.f,depth*axial_multiplier)*stop_factor);
                 result=general_de(point,stop,program,resources,lane,record);
                 if(record.fault)break;de=result.distance;iteration=uint(result.state.iteration);
                 combined_maximum=result.maximum;
@@ -273,7 +312,7 @@ inline ExactPixel general_primary_camera_attempt(constant ExactScene& scene,cons
                 if(de_limited) {
                     float step=last_step*-.5f;
                     for(uint remaining=scene.refinement_steps;remaining>0&&abs(de-stop)>.001f;--remaining) {
-                        ++record.refine_calls;depth+=step;point+=ray*step;stop=(depth*stop_factor+1.f)*base_stop;
+                        ++record.refine_calls;depth+=step;point=general_ray_point(start,ray,depth,resources);stop=(depth*stop_factor+1.f)*base_stop;
                         if(remaining<=1)break;
                         result=general_de(point,stop,program,resources,lane,record);
                         if(record.fault)break;de=result.distance;iteration=uint(result.state.iteration);
@@ -384,7 +423,7 @@ inline ExactSurface general_surface(ExactPixel pixel,constant ExactScene& scene,
     // drivers included; dIFS preparation sets its multiplier to zero.
     if(pixel.rm_result!=2) {
         gradient+=plus;
-        gradient+=stopmul*log(max(as_type<float>(scene.de_stop),as_type<float>(pixel.final_stop))*width);
+        gradient+=stopmul*mb3d_fp32::ln(max(as_type<float>(scene.de_stop),as_type<float>(pixel.final_stop))*width);
     }
     const float trap=general_double(pixel.orbit_trap),depth=max(0.f,general_double(pixel.depth));
     const float encoded=zmul*(sqrt(depth*zcorr+1.f)-1.f);
@@ -414,7 +453,7 @@ inline ExactSurface general_surface_camera(ExactPixel pixel,constant ExactScene&
 // Separate AO AIR uses the same helper bodies without re-exporting geometry kernels.
 #ifndef MB3D_NATIVE_GENERAL_HELPERS_ONLY
 kernel void native_general_gradient_abi(device uint* words [[buffer(0)]],uint tid [[thread_position_in_grid]]) {
-    if(tid)return;words[0]=4;words[1]=32;
+    if(tid)return;words[0]=9;words[1]=32;
 }
 // Bounded diagnostic entry point for the same production color codec.
 kernel void native_general_orbit_color_probe(device const mb3d_native::NativeHitColorPayload* input [[buffer(0)]],

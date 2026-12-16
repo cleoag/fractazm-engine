@@ -35,6 +35,7 @@ OUTPUT = Path("src/render/native_metal/generated/formula_state_effects.h")
 MANIFEST_SUFFIX = ".sources.tsv"
 WRAPPER = fx.NATIVE / "formula_wrapper.metal.h"
 MATH = fx.NATIVE / "formula_math.metal.h"
+STABLE_MATH = fx.NATIVE / "stable_math.metal.h"
 TRANSLATE_ADD = fx.NATIVE / "translate_add.metal.h"
 RESULT_CONTRACT = fx.NATIVE / "generated/formula_result_contracts.metal.h"
 NAMESPACES = {"internal": 0, "external": 1}
@@ -66,6 +67,11 @@ def sources(effects):
              str(TRANSLATE_ADD): translate_add, str(RESULT_CONTRACT): contract}
     for entry in effects["formulas"] + effects["internal_formulas"]:
         pairs[entry["generated"]] = entry["generated_sha256"]
+        if entry["id"] == 3601:  # MagVsXYZabs uses stable_math.metal.h
+            stable = effects.get("stable_math_sha256")
+            if not isinstance(stable, str) or len(stable) != 64 or any(c not in "0123456789abcdef" for c in stable):
+                raise ValueError("Missing analyzed stable math identity; regenerate effects")
+            pairs[str(STABLE_MATH)] = stable
     return sorted(pairs.items())
 
 

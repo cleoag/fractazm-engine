@@ -15,7 +15,7 @@ constant constexpr unsigned int FORMULA_ABOXPLATINUMB = 10050;
  struct NativeClosure0 {
  thread decltype ( fold ) & fold;
  auto operator ( ) ( E v ) const {
- return abs ( v + fold ) - ( abs ( v - fold ) + v );
+ return platinum_fold ( v , fold );
 
 }
 

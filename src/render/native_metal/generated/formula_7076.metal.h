@@ -18,14 +18,14 @@ constant constexpr unsigned int FORMULA__POLYFOLDSYM = 7076;
  const float DEG2RAD = 0.017453293f;
  float xs = p . x + Shift_x;
  float ys = p . y + Shift_y;
- float angle = atan2 ( ys , xs );
+ float angle = mb3d_fp32 :: polar ( ys , xs );
  float combined = angle + ( Skew_deg + Shift_deg ) * DEG2RAD;
  float sector_value = combined / TWOPI * Order;
  int sector_i = 0;
  float sector = native_fistp_sector ( sector_value , sector_i );
  float rot = - sector / Order * TWOPI + Shift_deg * DEG2RAD;
- float c = cos ( rot );
- float s = sin ( rot );
+ float2 cs = mb3d_fp32 :: circular ( rot );
+ float c = cs . y , s = cs . x;
  float rot_x = ys * s - xs * c;
  float rot_y = xs * s + ys * c;
  if ( ( sector_i & 1 ) == 0 ) {

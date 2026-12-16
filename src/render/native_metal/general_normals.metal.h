@@ -100,6 +100,10 @@ inline NativeNormalResult general_calculate_normals(float3 center,float depth,fl
     if(!all(isfinite(center))||!isfinite(depth)||!isfinite(offset)||offset<0){
         general_normal_fault(geometry,record,4);out.fault=record.fault;return out;}
     const auto first=general_normal_sample(center,stop,direct,true,program,resources,lane,geometry,record);
+    const float3 low=resources.point_error;
+    // Reconstruct the two axial probe residuals separately. Other
+    // stencils must not inherit the centre's residual.
+    resources.point_error=float3(0.f);
     out.smooth=first.smooth;float middle=first.value;float3 normal(0.f);
     if(smooth==8){
         const float step=offset*1.3333f;
@@ -113,24 +117,42 @@ inline NativeNormalResult general_calculate_normals(float3 center,float depth,fl
         }
         normal*=.0075f;
     }else{
+        const bool previous_probe=resources.normal_probe;
+        resources.normal_probe=!direct&&!smooth&&program.julia&&program.de_offset>0.f&&
+            native_selected_driver()==Hybrid3D&&!native_selected_formula_type();
+        if(resources.normal_probe){
+            // Keep each side at least 1.5 shared spans from the centre. The
+            // nominal DE increment is at most .004 pixel (64x span cap).
+            const float span=mb3d_native_gradient::orbit_span(center,program.de_offset);
+            const float increment=min(.004f,.1f*as_type<float>(scene.de_stop));
+            offset=max(offset,1.5f*span*increment/program.de_offset);
+        }
         for(uint sample=0;sample<3&&!record.fault;++sample){
             const uint axis=sample==0?2:sample==1?0:1;const float3 direction=general_column(scene,axis);
-            const float3 plus=center+direction*offset,minus=plus+direction*(-2.f*offset);
+            // Both sides use the same origin even at sub-ULP offsets.
+            const float3 plus=center+direction*offset,minus=center-direction*offset;
+            if(native_formula_id0==10049u)resources.point_error=low+fma(direction,float3(offset),center-plus);
             const float a=general_normal_sample(plus,stop,direct,direct,program,resources,lane,geometry,record).value;
+            if(native_formula_id0==10049u)resources.point_error=low+fma(direction,float3(-offset),center-minus);
             const float b=general_normal_sample(minus,stop,direct,direct,program,resources,lane,geometry,record).value;
-            normal[axis]=(direct?b-a:a-b)*.5f;
+            // Keep a whole-vector dependency across DE calls. Indexed stores
+            // intermittently lost X/Y on A19 Pro. Samples arrive in Z,X,Y order.
+            normal=float3(normal.yz,(direct?b-a:a-b)*.5f);
         }
+        resources.point_error=float3(0.f);
+        resources.normal_probe=previous_probe;
+        normal=normal.yzx;
     }
     if(smooth>0&&!record.fault){
         offset*=2.f;
         if(direct||smooth<8){
             float3 point=center+general_column(scene,0)*(-offset);
             middle+=general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value;
-            point+=general_column(scene,0)*(2.f*offset);
+            point=center+general_column(scene,0)*offset;
             middle+=general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value;
             point=center+general_column(scene,1)*(-offset);
             middle+=general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value;
-            point+=general_column(scene,1)*(2.f*offset);
+            point=center+general_column(scene,1)*offset;
             middle=(middle+general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value)*.2f;
         }
         const float step=offset*3.f/(float(smooth)+.5f),count=float(smooth)*2.f;
@@ -140,11 +162,12 @@ inline NativeNormalResult general_calculate_normals(float3 center,float depth,fl
             vx=general_normal_world(vx,scene);vy=general_normal_world(vy,scene);
             float sums[2]={0,0},squares[2]={0,0};
             for(uint axis=0;axis<2&&!record.fault;++axis){
-                const float3 direction=axis?vy:vx;float3 point=center+direction*(-float(smooth)*step);
+                const float3 direction=axis?vy:vx;
                 for(int i=-smooth;i<=smooth&&!record.fault;++i){
-                    if(i){const float value=general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value;
+                    if(i){
+                        const float3 point=center+direction*(float(i)*step);
+                        const float value=general_normal_sample(point,stop,direct,direct,program,resources,lane,geometry,record).value;
                         const float delta=(direct?middle-value:value-middle)/float(i);sums[axis]+=delta;squares[axis]+=delta*delta;}
-                    point+=direction*step;
                 }
             }
             float variance=squares[0]*count-sums[0]*sums[0];variance+=squares[1]*count-sums[1]*sums[1];

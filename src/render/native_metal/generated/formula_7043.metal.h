@@ -10,8 +10,9 @@ template<uint ID> FormulaVec3 execute_formula_dIFS_transform(FormulaVec3 p, Form
 constant constexpr unsigned int FORMULA__INVTORICAL = 7043;
  template < > FormulaVec3 execute_formula < FORMULA__INVTORICAL > ( FormulaVec3 p , FormulaParams params , thread float & de ) {
  const float R = params [ 0 ];
- float new_x = abs ( R - p . x ) * abs ( cos ( p . y ) );
- float new_y = new_x * tan ( p . y );
+ float2 cs = mb3d_fp32 :: circular ( p . y );
+ float new_x = abs ( R - p . x ) * abs ( cs . y );
+ float new_y = new_x * ( abs ( p . y ) <= 8192.f ? cs . x / cs . y : tan ( p . y ) );
  return FormulaVec3 ( new_x , new_y , p . z );
 
 }

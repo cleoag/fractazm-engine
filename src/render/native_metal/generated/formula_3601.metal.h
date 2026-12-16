@@ -1,5 +1,6 @@
 // Generated from 3D/MagVsXYZabs.inc; ARM branch, Native FP32.
 // Qualification: NOT RUN. Do not count source emission as GPU support.
+#include "../stable_math.metal.h"
 #pragma once
 namespace mb3d_native { namespace formula_3601 {
 template<uint ID> FormulaVec3 execute_formula(FormulaVec3, FormulaParams, thread float&);
@@ -9,6 +10,7 @@ template<uint ID> FormulaVec3 execute_formula_dIFS(FormulaVec3 p, FormulaParams 
 template<uint ID> FormulaVec3 execute_formula_dIFS_transform(FormulaVec3 p, FormulaParams a, thread float& v) { a[60]=v; float d=v; auto r=execute_formula<ID>(p,a,d); v=a[60]; return r; }
 constant constexpr unsigned int FORMULA_MAGVSXYZABS = 3601;
  template < > FormulaVec3 execute_formula < FORMULA_MAGVSXYZABS > ( FormulaVec3 p , FormulaParams params , thread float & de ) {
+ if ( params . resources -> orbit_error && mag_residual_domain ( p , * params . resources -> orbit_error ) ) return mag_point ( p , params , * params . resources -> orbit_error );
  const float Power = params [ 0 ];
  const float Axiom_1 = params [ 1 ];
  const float Axiom_2 = params [ 2 ];
@@ -35,23 +37,23 @@ constant constexpr unsigned int FORMULA_MAGVSXYZABS = 3601;
  float n_x = sqrt ( a * x * x + r_sq );
  float n_y = sqrt ( a * y * y + r_sq );
  float n_z = sqrt ( a * z * z + r_sq );
- n_x = pow ( n_x , Power );
- n_y = pow ( n_y , Power );
- n_z = pow ( n_z , Power );
+ n_x = mb3d_fp32 :: magnitude_power ( n_x , Power );
+ n_y = mb3d_fp32 :: magnitude_power ( n_y , Power );
+ n_z = mb3d_fp32 :: magnitude_power ( n_z , Power );
  if ( ! metal :: isfinite ( n_x ) || ! metal :: isfinite ( n_y ) || ! metal :: isfinite ( n_z ) ) {
  return FormulaVec3 ( qnan , qnan , qnan );
 
 }
- float theta = atan2 ( r , b * fabs ( x ) );
- float phi = atan2 ( r , b * fabs ( y ) );
- float tango = atan2 ( r , b * fabs ( z ) );
+ float theta = mb3d_fp32 :: scaled_angle_cosine ( r , b * fabs ( x ) , Axiom_1 , CxM );
+ float phi = mb3d_fp32 :: scaled_angle_cosine ( r , b * fabs ( y ) , Axiom_1 , CxM );
+ float tango = mb3d_fp32 :: scaled_angle_cosine ( r , b * fabs ( z ) , Axiom_1 , CxM );
  if ( ! metal :: isfinite ( theta ) || ! metal :: isfinite ( phi ) || ! metal :: isfinite ( tango ) ) {
  return FormulaVec3 ( qnan , qnan , qnan );
 
 }
- float out_x = fabs ( n_x * cos ( Axiom_1 * theta + CxM ) + Cx * CxM );
- float out_y = fabs ( n_y * cos ( Axiom_1 * phi + CxM ) + Cy * CyM );
- float out_z = fabs ( n_z * cos ( Axiom_1 * tango + CxM ) + Cz * CzM );
+ float out_x = fabs ( n_x * theta + Cx * CxM );
+ float out_y = fabs ( n_y * phi + Cy * CyM );
+ float out_z = fabs ( n_z * tango + Cz * CzM );
  if ( ! metal :: isfinite ( out_x ) || ! metal :: isfinite ( out_y ) || ! metal :: isfinite ( out_z ) ) {
  return FormulaVec3 ( qnan , qnan , qnan );
 

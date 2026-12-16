@@ -123,6 +123,8 @@ struct RenderOptions {
     std::string parity_trace_detail;
     ParityTraceStageRangeStateHandle parity_trace_stage_state;
     bool diag_only = false;
+    // Scene API / MB3D_DETRNG primary ray stream. Legacy CLI defaults to task order.
+    bool pixel_jitter = false;
     bool deterministic_mode = false;
     uint32_t deterministic_seed = 0x24563487u;
     bool verbose = false;
@@ -140,6 +142,9 @@ struct RenderOptions {
     // width x height frame, starting at (lattice_x, lattice_y); the result has
     // that many pixels. 1: the whole frame. Other renderers refuse a lattice.
     int lattice_stride = 1, lattice_x = 0, lattice_y = 0;
+    // Preview only. One row-major offset per 4x4 cell, borrowed for this call.
+    const uint8_t* preview_cells = nullptr;
+    size_t preview_cell_count = 0;
     // Metal only: stop once an engine admits the frame (capabilities, options,
     // buffer sizes against the device's budget). Nothing is dispatched and the
     // result holds no image.

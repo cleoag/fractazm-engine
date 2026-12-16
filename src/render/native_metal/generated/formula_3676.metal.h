@@ -9,6 +9,7 @@ template<uint ID> FormulaVec3 execute_formula_dIFS(FormulaVec3 p, FormulaParams 
 template<uint ID> FormulaVec3 execute_formula_dIFS_transform(FormulaVec3 p, FormulaParams a, thread float& v) { a[60]=v; float d=v; auto r=execute_formula<ID>(p,a,d); v=a[60]; return r; }
 constant constexpr unsigned int FORMULA__RECFOLD = 3676;
  template < > FormulaVec3 execute_formula < FORMULA__RECFOLD > ( FormulaVec3 p , FormulaParams params , thread float & de ) {
+ if ( params . resources -> orbit_error && mag_residual_domain ( p , * params . resources -> orbit_error ) ) return rec_point ( p , params , * params . resources -> orbit_error );
  using namespace numeric;
  using E = Extended80;
  ExtendedScope scope;

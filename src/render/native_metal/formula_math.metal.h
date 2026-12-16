@@ -1,6 +1,7 @@
 #pragma once
 #include <metal_stdlib>
 #include "formula_abi.h"
+#include "stable_math.metal.h"
 #include "formula_selector.h"
 #include "riemann_reconstruction.metal.h"
 #include "translate_add.metal.h"
@@ -101,6 +102,198 @@ inline bool native_aboxmod1_inner(float radius_squared,FormulaParams params) {
 inline bool native_box_inner_unordered(float radius_squared,FormulaParams params) {
     return isnan(radius_squared) || native_aboxmod1_inner(radius_squared,params);
 }
+// ABoxPlatinumB: abs(v+fold) - (abs(v-fold)+v) loses the low bits
+// of interior coordinates. Keep the original expression for unusual folds
+// and large values where an intermediate could exceed binary32.
+inline float platinum_fold(float v,float fold) {
+    if(fold>=0.f && max(abs(v),fold)<=0x1.fffffep125f)
+        return v>fold ? (fold+fold)-v : v< -fold ? -(fold+fold)-v : v;
+    return abs(v+fold)-(abs(v-fold)+v);
+}
+
+// Retain the rounding error of a finite normal FP32 parameter. The low
+// word difference is signed and bounded by half a float ULP (2^28 units
+// of the original significand). This is an input conversion only.
+inline float parameter_residual(FormulaParams a,uint index) {
+    const float value=a[index];
+    if(!isnormal(value))return 0.f;
+    const ulong bits=a.bits(index);
+    const int difference=as_type<int>(uint(bits)-uint(mb3d_metal_exact::native_encode_double(value)));
+    const int exponent=int((bits>>52)&2047ul)-1023-52;
+    return ldexp(float(value<0.f?-difference:difference),exponent);
+}
+
+// Outside this interval use the original guards and algebra. Leave
+// exponent headroom for the squared axis and the angle denominator.
+inline bool mag_residual_domain(FormulaVec3 v,thread float3& low){
+    const float h=max(abs(v.x),max(abs(v.y),abs(v.z)));
+    if(h>=0x1p-48f && h<=0x1p56f)return true;
+    low=float3(0.f);
+    return false;
+}
+
+inline float3 rounded_sum(float3 x,float3 y,thread float3& low){
+#pragma clang fp contract(off)
+    float3 t=x+y,d=t-x;
+    low+=(x-(t-d))+(y-d);
+    return t;
+}
+// Reduce atan2 to one octant, retaining the quotient and angle errors
+// through the subtraction from pi/2. Evaluate sine on [-pi/2,pi/2].
+// The low terms of 1/120 and 1/6 correct the leading Taylor coefficients.
+inline float mag_angle(float y,float x,float scale,float ds,float delta,thread float& lo) {
+#pragma clang fp contract(off)
+    const float h=max(x,y),l=min(x,y);
+    const bool reduce=l>h*.41421356f;
+    const float den=reduce?h+l:h,num=reduce?l-h:l,t=num/den;
+    const float dt=fma(-t,reduce?l-(den-h):0.f,fma(-t,den,num))/den;
+    const float q=-t*t;
+    float a=fma(q,1.f/21.f,1.f/19.f);
+    a=fma(q,a,1.f/17.f);
+    a=fma(q,a,1.f/15.f);
+    a=fma(q,a,1.f/13.f);
+    a=fma(q,a,1.f/11.f);
+    a=fma(q,a,1.f/9.f);
+    a=fma(q,a,1.f/7.f);
+    a=fma(q,a,1.f/5.f);
+    a=fma(q,a,1.f/3.f);
+    const float v=fma(t*q,a,t),dv=fma(t*q,a,t-v)+(fma(t,q,-(t*q))+t*fma(-t,t,-q))*a+dt/(1.f-q);
+    const float base=reduce?.7853981634f:y>x?1.5707963268f:0.f;
+    const float low=reduce?-2.18556941433e-8f:y>x?-4.37113882867e-8f:0.f;
+    const float angle=y>x?-v:v;
+    const float b=fma(-scale,base,1.5707963268f),r=fma(-scale,angle,b);
+    const float db0=1.5707963268f-b,db1=b-r;
+    const float dr=(fma(-scale,base,db0)+(1.5707963268f-db0-b)+fma(-scale,angle,db1)+(b-db1-r))-
+        (4.37113882867e-8f+scale*(low+delta+(y>x?-dv:dv))+ds*(base+angle));
+    const float z=-r*r;
+    float c=fma(z,1.f/6227020800.f,1.f/39916800.f);
+    c=fma(z,c,1.f/362880.f);
+    c=fma(z,c,1.f/5040.f);
+    const float d=fma(z,c,1.f/120.f);
+    const float low_d=fma(z,c,1.f/120.f-d)-4.346172e-10f;
+    const float f=fma(z,d,1.f/6.f);
+    const float dz=fma(-r,r,-z);
+    const float df=fma(z,d,1.f/6.f-f)-4.9670537e-9f+low_d*z+dz*d;
+    const float rz=r*z,s=fma(rz,f,r);
+    lo=fma(rz,f,r-s)+dr*sqrt(max(0.f,1.f-s*s))+(fma(r,z,-rz)+dz*r)*f+rz*df;
+    return s;
+}
+
+// For power 5/4, n^power = n*sqrt(sqrt(n)). Propagate the residual
+// fma(-root,root,input)/(2*root) through each square root. The input
+// constant is the same FP32 point as in the ordinary non-Julia wrapper.
+inline FormulaVec3 mag_point(FormulaVec3 v,FormulaParams a,thread float3& low){
+#pragma clang fp contract(off)
+    float3 p(v.x,v.y,v.z);
+    const float3 x=abs(p),dx=select(low,-low,p<0.f);
+    float3 sq=x*x,ds=fma(x,x,-sq)+2.f*x*dx;
+    const float xy=sq.x+sq.y,t=xy-sq.x,ss=xy+sq.z,u=ss-xy;
+    const float dsq=((sq.x-(xy-t))+(sq.y-t))+((xy-(ss-u))+(sq.z-u))+ds.x+ds.y+ds.z;
+    const float r=sqrt(ss),dr=(dsq+fma(-r,r,ss))/(2.f*r);
+    const float b=a[1],db=parameter_residual(a,1);
+    const float3 q=fma(sq,float3(a[2]),float3(ss));
+    const float3 dq=fma(sq,float3(a[2]),ss-q)+(ss-(q-(q-ss)))+a[2]*ds+parameter_residual(a,2)*sq+dsq;
+    const float3 n=sqrt(q),dn=(fma(-n,n,q)+dq)/ (2.f*n);
+    const float3 h=sqrt(n),dh=(fma(-h,h,n)+dn)/(2.f*h);
+    const float3 k=sqrt(h),dk=(fma(-k,k,h)+dh)/(2.f*k);
+    const float3 mag=n*k,dm=fma(n,k,-mag)+n*dk+k*dn;
+    const float3 w=x*1.25f,axis=b*w;
+    const float3 da=fma(w,float3(b),-axis)+db*w+b*(fma(x,float3(1.25f),-w)+1.25f*dx);
+    // First-order correction to atan2(r,axis).
+    const float3 delta=(axis*dr-r*da)/(ss+axis*axis);
+    float3 angle,angle_error;
+    for(uint i=0;i<3;i++){
+        float d;
+        angle[i]=mag_angle(r,axis[i],b,db,delta[i],d);
+        angle_error[i]=d;
+    }
+    float3 y=mag*angle;
+    low=fma(mag,angle,-y)+dm*angle+mag*angle_error;
+    y=rounded_sum(y,float3(a[8]*a[3],a[9]*a[4],a[10]*a[5]),low);
+    const float3 z=y+low;
+    low=select(low-(z-y),-low+(z-y),z<0.f);
+    return FormulaVec3(abs(z.x),abs(z.y),abs(z.z));
+}
+// With half scale the sum and difference cancel one coordinate each.
+// The sign of az-ax-shift selects their order. Y passes through unchanged.
+inline FormulaVec3 rec_point(FormulaVec3 v,FormulaParams a,thread float3& low){
+#pragma clang fp contract(off)
+    const float3 p(v.x,v.y,v.z);
+    const float ly=low.y;
+    low=select(low,-low,p<0.f);
+    const bool left=abs(p.z)-abs(p.x)>=a[1];
+    float3 x=left?abs(p):abs(p.zyx);
+    low=left?low:low.zyx;
+    const float f=left?a[1]:-a[1];
+    low.xz=-low.xz;x.xz=-x.xz;
+    x=rounded_sum(x,float3(.5f*(a[2]-a[3]-f),0.f,.5f*(a[2]-a[3]+f)),low);
+    if(x.x>=0.f)for(int i=1;i<int(a[4]);++i){
+        if(x.x<=a[0])break;
+        const float u=2.f*a[0]-x.x;
+        const float d=u-2.f*a[0];
+        const float e=((2.f*a[0]-(u-d))-(x.x+d))-low.x;
+        low.x=u<0.f?-e:e;
+        x.x=abs(u);
+    }
+    const float3 z=x+low;low-=z-x;
+    low.y=ly;
+    return FormulaVec3(z.x,v.y,z.z);
+}
+
+// The postlinear pull can change sign or branch after just a few folds.
+// Carry a local FP32 residual through translations, reflection and inversion.
+// There is no second traversal, and the original inner-sphere guard applies.
+struct MandalexPoint {
+    float3 high,low;
+    void add(float3 b,float3 c) thread {
+#pragma clang fp contract(off)
+        const float3 total=high+b,delta=total-high;
+        const float3 error=((high-(total-delta))+(b-delta))+(low+c);
+        high=total+error;low=error-(high-total);
+    }
+    void pull(float threshold,float effect,float residual,int mask) thread {
+        const bool3 inside=abs(high)<threshold;
+        if(int(inside.x)+int(inside.y)+int(inside.z)!=(mask&3))return;
+        const float3 sign=select(float3(-1.f),float3(1.f),high<=0.f);
+        const float amount=threshold*effect;
+        add(sign*amount,sign*fma(threshold,effect,-amount)+sign*(threshold*residual));
+    }
+};
+inline FormulaVec3 unrotated_mandalex(FormulaVec3 v,FormulaParams a,thread float& de,thread float3& low){
+#pragma clang fp contract(off)
+    MandalexPoint p{float3(v.x,v.y,v.z),low};
+    const float effect_error=parameter_residual(a,15);
+    p.pull(a[13],a[15],effect_error,int(a[16]));
+    const float fold=a[3];
+    const bool3 top=p.high>=fold,bot=p.high< -fold;
+    p.high=select(p.high,-p.high,top|bot);
+    p.low=select(p.low,-p.low,top|bot);
+    p.add(select(select(float3(0.f),float3(-2.f*fold),bot),float3(2.f*fold),top),float3(0.f));
+    const float3 x=p.high;
+    const float rr=(x.z*x.z+x.y*x.y)+x.x*x.x;
+    const bool inner=native_box_inner_unordered(rr,a);
+    const float scale=inner?native_aboxmod1_inner_scale(a):1.f>=rr?a[0]/rr:a[0];
+    de*=scale;
+    p.high=x*scale;
+    const float3 before=p.low;
+    p.low=fma(x,float3(scale),-p.high)+p.low*scale;
+    if(rr>0.f && rr<=1.f && !inner){
+        // Reconstruct the error in the ordered sum of three squares,
+        // then use the division residual to correct the scaled point.
+        const float3 square=x*x;
+        const float yz=square.z+square.y,m=yz-square.z,t=rr-yz;
+        const float l=((square.z-(yz-m))+(square.y-m))+((yz-(rr-t))+(square.x-t));
+        const float3 errors=fma(x,x,-square)+2.f*x*before;
+        const float lr=l+errors.x+errors.y+errors.z;
+        const float correction=fma(-scale,lr,fma(-scale,rr,a[0]))/rr;
+        p.low+=x*correction;
+    }
+    p.add(float3(a[17],a[18],a[19]),float3(0.f));
+    p.pull(a[14],a[15],effect_error,int(a[16]));
+    low=p.low;
+    return FormulaVec3(p.high.x,p.high.y,p.high.z);
+}
+
 inline thread int& native_formula_counter(FormulaParams params){
     *params.counter_written=true;
     return *params.counter;

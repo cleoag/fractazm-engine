@@ -428,6 +428,7 @@ static void print_usage() {
         "  --diag-only             Process only diagnostic sample pixels\n"
         "  --mc-samples N          Native Monte Carlo, 1..65535 samples/pixel\n"
         "  --mc-linear-dump <path> Save Monte Carlo linear RGB means as text\n"
+        "  --pixel-jitter           Seed authored first steps by screen pixel (scene API)\n"
         "  --deterministic          Test-mode deterministic render path for parity work\n"
         "  --precision <mode>       compatible (software x87) or native (CPU FP64 / Metal FP32)\n"
         "  --profile-json <path>    Write ordinary full-render stage timings to a new JSON file\n"
@@ -1274,6 +1275,8 @@ static int main_impl(int argc, char* argv[], CLIProfile& profile) {
                     std::fprintf(stderr, "Error: --mc-samples must be 1..65535\n"); return 1;
                 }
                 opts.mc_samples = static_cast<int>(count);
+            } else if (std::strcmp(arg, "--pixel-jitter") == 0) {
+                opts.pixel_jitter = true;
             } else if (std::strcmp(arg, "--deterministic") == 0) {
                 opts.deterministic_mode = true;
             } else if (std::strcmp(arg, "--backend") == 0) {

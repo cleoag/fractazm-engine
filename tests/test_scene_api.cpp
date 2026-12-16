@@ -351,9 +351,46 @@ int main(int argc, char** argv) {
                 CHECK(samples.depth[sample] == reference.depth[target] &&
                       std::memcmp(&samples.last[4 * sample], &reference.last[4 * target], 4) == 0);
             }
+#ifdef MB3D_METAL_SLICED_PRIMARY
+            MB3DRenderRequest cells = draft;
+            cells.lattice_stride = 4;
+            cells.lattice_x = 0;
+            std::vector<unsigned char> sites(25 * 19);
+            for (int i = 0; i < 25 * 19; ++i)
+                sites[i] = (i % 25 == 24 ? 0 : i % 4) + (i / 25 == 18 ? 0 : (i / 4 % 4) * 4);
+            Frames selected;
+            CHECK(mb3d_renderer_render_cells(renderer, dof, &cells, sites.data(), sites.size(), nullptr,
+                collect, &selected, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
+            CHECK(selected.widths == std::vector<int>({25}) && selected.depth.size() == sites.size());
+            for (int i = 0; i < 25 * 19; ++i) {
+                const int target = (4 * (i / 25) + sites[i] / 4) * cells.width + 4 * (i % 25) + sites[i] % 4;
+                CHECK(selected.depth[i] == reference.depth[target] &&
+                      std::memcmp(&selected.last[4 * i], &reference.last[4 * target], 4) == 0);
+            }
+            cells.quality = MB3D_QUALITY_FINAL;
+            CHECK(mb3d_renderer_render_cells(renderer, dof, &cells, sites.data(), sites.size(), nullptr,
+                collect, &refused, error, sizeof(error)) == MB3D_RENDER_FAILED && refused.widths.empty());
+#endif
             draft.quality = MB3D_QUALITY_FINAL;
             CHECK(mb3d_renderer_render(renderer, dof, &draft, nullptr, collect, &refused, error, sizeof(error)) == MB3D_RENDER_UNSUPPORTED && refused.widths.empty());
             mb3d_scene_destroy(dof);
+
+            // With authored first-step jitter the same ray must still hit the
+            // same depth, even with a different compact index and worker count.
+            MB3DScene* jitter = mb3d_scene_load((root + "/mb3d/M3Parameter/Theli-At - Black Mandelbulb.m3p").c_str(), error, sizeof(error));
+            CHECK(jitter);
+            Frames sparse, dense;
+            auto subset = denseDraft;
+            subset.lattice_stride = 2;
+            subset.lattice_x = subset.lattice_y = 1;
+            subset.thread_count = 2;
+            denseDraft.thread_count = 3;
+            CHECK(mb3d_renderer_render(renderer, jitter, &subset, nullptr, collect, &sparse, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
+            CHECK(mb3d_renderer_render(renderer, jitter, &denseDraft, nullptr, collect, &dense, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
+            CHECK(sparse.visible > 0 && sparse.depth.size() == 48 * 36 && dense.depth.size() == 97 * 73);
+            for (int y = 0; y < 36; ++y) for (int x = 0; x < 48; ++x)
+                CHECK(sparse.depth[y * 48 + x] == dense.depth[(2 * y + 1) * 97 + 2 * x + 1]);
+            mb3d_scene_destroy(jitter);
             part.quality = MB3D_QUALITY_FINAL;
             // The four parts of a frame against the frame rendered whole.
             MB3DRenderRequest whole = part;
@@ -649,6 +686,10 @@ int main(int argc, char** argv) {
     CHECK(mb3d_renderer_render(renderer, scene, &still, nullptr, collect, &here, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
     CHECK(mb3d_renderer_render(renderer, moved, &still, nullptr, collect, &there, error, sizeof(error)) == MB3D_RENDER_SUCCESS);
     std::vector<unsigned char> warped(here.last.size());
+    MB3DFrameProjection projection{};
+    CHECK(mb3d_scene_frame_projection(scene, 192, 144, &projection));
+    CHECK(projection.step > 0 && projection.fan > 0 && projection.inverse_z_mul > 0 && projection.depth_scale > 0);
+    CHECK(!mb3d_scene_frame_projection(scene, 0, 144, &projection));
     CHECK(mb3d_scene_reproject_frame(scene, scene, here.last.data(), here.depth.data(), 192, 144, warped.data()) == 1);
     CHECK(warped == here.last);
     const double coverage = mb3d_scene_reproject_frame(scene, moved, here.last.data(), here.depth.data(), 192, 144, warped.data());

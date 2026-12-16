@@ -1,4 +1,5 @@
 #pragma once
+#include "stable_math.metal.h"
 #include "formula_abi.h"
 #include "native_inside_math.h"
 #include "internal_formulas.metal.h"
@@ -142,10 +143,10 @@ inline bool native_advance(thread NativeFormulaState& s,constant NativeFormulaPr
 inline float native_analytic_result(thread const NativeFormulaState& s,
     constant NativeFormulaProgram& p,bool four,bool interpolated,uint slot) {
     if(!four && !interpolated && (p.de_option&0x38)==32)
-        return sqrt(s.rout)*.5f*log(s.rout)/s.derivative[0];
+        return sqrt(s.rout)*.5f*mb3d_fp32::ln(s.rout)/s.derivative[0];
     float derivative=four?s.derivative[0]:s.xyz[3];
     switch(p.de_option&7){
-    case 4:{float v=abs(s.xyz[(four||interpolated)?2:1]);return v*log(v)/derivative;}
+    case 4:{float v=abs(s.xyz[(four||interpolated)?2:1]);return v*mb3d_fp32::ln(v)/derivative;}
     case 7:return sqrt(s.rout/s.rstop)*pow(abs(p.slots[slot].negative_params[1]),-float(s.iteration));
     default:return sqrt(s.rout)/abs(derivative);
     }
@@ -154,12 +155,47 @@ inline float native_analytic_result(thread const NativeFormulaState& s,
 inline void native_range_exit(thread const NativeResources& resources) {
     if(resources.range_exits)++*resources.range_exits;
 }
+// Only a single, unrotated Julia Mandalex can carry a coordinate error
+// between iterations. A different slot or rotation needs its own transform.
+inline bool compensate_mandalex(constant NativeFormulaProgram& p) {
+    if(native_formula_id0!=10049u || native_selected_driver()!=Hybrid3DAnalytic ||
+       native_selected_formula_type() || !p.julia || p.start_slot || p.repeat_slot || p.end_slot)
+        return false;
+    constant auto& slot=p.slots[0];
+    if(slot.id!=10049u || slot.param_count!=17 || slot.params[3]<0.f)return false;
+    for(uint i=0;i<9;++i)if(slot.params[4+i]!=(i%4==0?1.f:0.f))return false;
+    return true;
+}
+// A coordinate residual belongs to the whole orbit. Never let a slot
+// that does not transform it, a Julia constant or a wrapper addition
+// enter this two-slot path. Keep the original formula for other powers,
+// phase shifts and non-integral fold parameters.
+inline bool compensate_mag_fold(constant NativeFormulaProgram& p) {
+    if(native_formula_id0!=3601u || native_formula_id1!=3676u ||
+       native_selected_driver()!=Hybrid3D || native_selected_formula_type() ||
+       p.julia || p.start_slot || p.repeat_slot || p.end_slot!=1)return false;
+    constant auto& a=p.slots[0];
+    constant auto& b=p.slots[1];
+    if(a.id!=3601u || b.id!=3676u || a.param_count!=8 || b.param_count!=7 ||
+       a.wrapper_flags!=1 || b.wrapper_flags!=1 || a.traits || b.traits ||
+       a.params[0]!=1.25f || a.params[1]<=0.f || a.params[1]>2.f ||
+       a.params[2]<0.f || a.params[2]>2.f || a.params[3]!=0.f ||
+       a.params[4]!=1.f || a.params[5]!=1.f || b.params[5]!=.5f ||
+       b.params[0]<0.f || b.params[4]<1.f || b.params[4]>1000.f)return false;
+    for(uint i=0;i<5;++i)
+        if(abs(b.params[i])>65536.f || trunc(b.params[i])!=b.params[i])return false;
+    return true;
+}
 // Orbit passes from s, stopping before pass pass_limit. A pass leaving the
 // FP32 range returns at once with exit_pass set; s is then undefined.
 template<uint Part=0> inline float native_orbit_passes(constant NativeFormulaProgram& p,thread NativeFormulaState& s,
-    thread const NativeResources& resources,thread NativeFormulaFault& f,
+    thread const NativeResources& input,thread NativeFormulaFault& f,
     thread mb3d_native_gradient::RadiusRange* radius_range,uint pass_limit,thread uint& exit_pass,thread bool& inert) {
     const uint driver=native_part_driver<Part>();
+    NativeResources resources=input;
+    float3 error=input.point_error;
+    // A range retry starts from the original point, including its residual.
+    resources.orbit_error=compensate_mandalex(p)||compensate_mag_fold(p)?&error:nullptr;
     if(radius_range)*radius_range={};
     const bool difs=driver>=HybridDifs;
     const bool interpolated=driver>=Interpolated3D && driver<=Interpolated4DAnalytic;
@@ -391,19 +427,28 @@ template<uint Part=0> inline NativeOrbitResult native_distance_controlled(float3
             // FP32 range retry: a gradient not representable at the escape
             // iteration is evaluated once at the previous one, rerunning the
             // center like a sample. Color/smoothing keep the original orbit.
+            // With a varying constant, a multi-slot hybrid can feed the
+            // displacement back into a later formula. Keep its original
+            // per-axis step until a wider stencil is validated for that case.
+            const bool single=p.start_slot==p.end_slot && p.repeat_slot==p.end_slot;
+            float span=(p.julia || single)
+                ? mb3d_native_gradient::orbit_span(point,p.de_offset) : 0.f;
+            // Differencing two numerical DE values amplifies cancellation.
+            // Keep the existing sample normalization and iteration budget.
+            if(resources.normal_probe)span=max(span,2.f*p.de_offset);
             float center=radius;int steps=iterations;uint limit=0xffffffffu;
             for(bool retried=false;;retried=true){
                 s.max_iterations=steps;bounded_minimum=false;
                 float3 delta;bool representable=true;
                 for(uint axis=0;axis<3&&representable;++axis){float original=s.c[axis];
-                    const auto sample=mb3d_native_gradient::sample(original,p.de_offset);
+                    const auto sample=mb3d_native_gradient::sample(original,p.de_offset,span);
                     if(!sample.valid){native_fail(fault,InvalidFormulaAbi,s);return out;}
                     s.c[axis]=sample.coordinate;
                     mb3d_native_gradient::RadiusRange range;
                     native_run_orbit<Part>(p,s,resources,fault,&range,limit);s.c[axis]=original;if(fault.code)return out;
                     if((driver==Hybrid3D||driver==Hybrid4D)&&s.rout>s.rstop&&
                        mb3d_native_gradient::minimum_clamp_proven(range,center,sample.scale,
-                           center*log(center)*p.de_scale,p.de_offset_floor,stop)) {
+                           center*mb3d_fp32::ln(center)*p.de_scale,p.de_offset_floor,stop)) {
                         bounded_minimum=true;delta[axis]=0.f;continue;
                     }
                     const float difference=center-s.rout;
@@ -411,7 +456,7 @@ template<uint Part=0> inline NativeOrbitResult native_distance_controlled(float3
                     representable=isfinite(delta[axis]);
                     if(!representable&&(driver==Hybrid3D||driver==Hybrid4D)&&
                        mb3d_native_gradient::difference_minimum_clamp_proven(difference,center,sample.scale,
-                           center*log(center)*p.de_scale,p.de_offset_floor,stop)) {
+                           center*mb3d_fp32::ln(center)*p.de_scale,p.de_offset_floor,stop)) {
                         bounded_minimum=true;delta[axis]=0.f;representable=true;
                     }
                 }

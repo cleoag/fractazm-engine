@@ -1065,6 +1065,12 @@ static RenderResult RenderOrdinary(TMandHeader10& header, THeaderCustomAddon& ad
                         mb3d::ParityEndStage();
                     }
 
+                    // MB3D_DETRNG initializes from the full camera address. The
+                    // march itself advances this seed once when taking its first step.
+                    if (opts.pixel_jitter && localMct.bMCTFirstStepRandom) {
+                        threadSeed = uint32_t(screenY) * uint32_t(localMct.iMandWidth) + uint32_t(screenX);
+                        mb3d::PasLcgNext(threadSeed);
+                    }
                     RaySetupDumpRecord* raySetup = nullptr;
                     if (!result.ray_setup_records.empty()) {
                         raySetup = &result.ray_setup_records[static_cast<size_t>(idx)];

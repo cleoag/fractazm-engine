@@ -2,11 +2,26 @@
 # Build MB3D.xcframework: one merged static library per Apple platform, the
 # public C headers and that platform's Metal shader library.
 # Minimum OS: macOS 14.0, iOS 17.0, visionOS 1.0 (matches swift/Package.swift).
-#   scripts/build_xcframework.sh [macos] [ios] [ios-simulator] [visionos] [visionos-simulator]
+#   scripts/build_xcframework.sh [--sliced-primary|--sliced-ios] [macos] [ios] [ios-simulator] [visionos] [visionos-simulator]
 # Without arguments every platform is built. Output: xcframework/ (git-ignored).
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/xcframework"
+schedule=dense
+if [ "${1:-}" = --sliced-primary ]; then
+    shift
+    schedule=all
+    # Keep the experimental SDK separate from the shipping library and app pin.
+    dev="$root/comparison/runs/sliced-primary-sdk"
+    out="$dev/xcframework"
+    mkdir -p "$dev/swift"
+    cp "$root/swift/Package.swift" "$dev/swift/"
+    ln -sfn "$root/swift/Sources" "$dev/swift/Sources"
+    echo "Local development SDK: $dev"
+elif [ "${1:-}" = --sliced-ios ]; then
+    shift
+    schedule=ios
+fi
 [ $# -gt 0 ] || set -- macos ios ios-simulator visionos visionos-simulator
 rm -rf "$out/MB3D.xcframework"
 mkdir -p "$out/headers/mb3d"
@@ -31,9 +46,14 @@ for platform in "$@"; do
         *) echo "Unknown platform: $platform" >&2; exit 2 ;;
     esac
     build="$out/$platform"
+    sliced=OFF
+    case "$schedule:$platform" in
+        all:*) sliced=ON ;;
+        ios:ios|ios:ios-simulator) sliced=ON; build="$out/$platform-sliced" ;;
+    esac
     # shellcheck disable=SC2086
     cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-        -DMB3D_ENABLE_PARITY_TRACE=OFF $flags
+        -DMB3D_ENABLE_PARITY_TRACE=OFF -DMB3D_METAL_SLICED_PRIMARY="$sliced" $flags
     cmake --build "$build" --target mb3d_render_backend -j "$(sysctl -n hw.ncpu)"
     libtool -static -o "$build/libmb3d.a" $(find "$build" -maxdepth 1 -name 'libmb3d_*.a')
     arguments="$arguments -library $build/libmb3d.a -headers $out/headers"

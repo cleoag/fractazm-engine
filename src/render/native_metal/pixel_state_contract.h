@@ -156,7 +156,7 @@ inline StateMask first_callback_equivalence(const NativeFormulaProgram& p){
     // their dependencies. Regenerating the effects after a source change does
     // not silently renew this stronger conditional-effect proof.
     if(std::string_view(generated_effects::kSourcesSha256)!=
-        "9d04fb63072496222defd88f51bd22865a58804bc77814b3682106e834fe8097")return 0;
+        "d7eb7219d5384e61ab70d7cf1d9ede7e125d3303bbfddcfb9f063b01fda0ef1e")return 0;
     if(p.formula_type||!((p.driver==Hybrid3D&&p.de_option==0)||
         (p.driver==Hybrid3DAnalytic&&(p.de_option==2||p.de_option==11)))||
         p.start_slot>p.end_slot||p.end_slot>=6||p.repeat_slot>p.end_slot||

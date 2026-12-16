@@ -13,8 +13,8 @@ struct Entry {
     std::uint32_t param_count,traits,wrapper_flags;
     std::uint64_t reads,writes,contained;
 };
-inline constexpr char kEffectsSha256[]="3c523f483284c4bef084d0714df1995f53952772b2453cf4ae8222e7aa148b35";
-inline constexpr char kSourcesSha256[]="9d04fb63072496222defd88f51bd22865a58804bc77814b3682106e834fe8097";
+inline constexpr char kEffectsSha256[]="fe0599244ab41a821b413b03a93afb0ca75398252635231d159f0655c6966334";
+inline constexpr char kSourcesSha256[]="d7eb7219d5384e61ab70d7cf1d9ede7e125d3303bbfddcfb9f063b01fda0ef1e";
 inline constexpr Entry kEntries[]={
     {0,0,false,0,0,0,0,0x707ull,0x7ull,0x0ull},
     {0,1,false,0,0,0,0,0x1000707ull,0x7ull,0x0ull},
